@@ -38,6 +38,7 @@ Status (2026-10): in production; unit tests and `kustomize build` pass in CI. Th
 | Logging | meta log (who/what/when/how long, no prompt text) always; body log opt-in and separate |
 | Metrics | requests, latency & TTFT histograms, tokens, estimated-usage rows, fallbacks, rate-limited, auth failures, backend health, in-flight |
 | Tools | `/tools/{name}/…` reverse proxy for non-LLM services (e.g. a search index) under the same keys |
+| Cache isolation | for vLLM backends marked `cache_salt: true`, the gateway sets vLLM's `cache_salt` from the caller's key (mixed with the caller's own salt, e.g. per user), so prefix-cache hits — and their timing side channel — never cross keys |
 
 ## Run it
 
@@ -67,7 +68,7 @@ curl -s localhost:18000/v1/chat/completions -H "Authorization: Bearer $(head -1 
 Tests (no models needed — a fake upstream is driven in-process):
 
 ```bash
-pip install -e .[dev] && pytest -q      # 25 tests: auth, IP, rate limit, routing, fallback, recovery, key pinning, static keys, metering, streaming, tools, metrics
+pip install -e .[dev] && pytest -q      # 26 tests: auth, IP, rate limit, routing, fallback, recovery, key pinning, static keys, cache salt, metering, streaming, tools, metrics
 ```
 
 ## Measurements
