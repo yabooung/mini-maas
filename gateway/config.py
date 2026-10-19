@@ -27,6 +27,13 @@ class HealthCfg(BaseModel):
     interval_seconds: float = 5.0
     timeout_seconds: float = 2.0
     unhealthy_after: int = 2
+    # Generation probe for backends with `probe_generate: true`: a 1-token chat completion. Catches a
+    # server whose HTTP layer still answers GET /models while its generation loop is dead (2026-10-18:
+    # MLX metal::malloc crash left /models at 200 and every completion hanging until the 1800 s timeout).
+    # Timeout 60 s: callers that bypass the gateway can still hold the server in a long prefill
+    # (70.5 s measured behind a ~9k-char prompt), so two probes in a row must exceed it to mark it down.
+    generate_interval_seconds: float = 30.0
+    generate_timeout_seconds: float = 60.0
 
 
 class RateLimitCfg(BaseModel):
@@ -46,6 +53,9 @@ class BackendCfg(BaseModel):
     # always sets it to a value derived from the caller's key (+ the caller's own salt, if any), so
     # different keys never share cached prefixes and a client cannot pick another key's salt.
     cache_salt: bool = False
+    # Also probe with a real 1-token completion (model = models[0]). Then only a successful generation
+    # (probe or proxied request) clears failures; a GET /models success alone no longer does.
+    probe_generate: bool = False
 
     def resolve_model(self, requested: str) -> str | None:
         """Return the backend's own model name for a requested name, or None if unserved."""

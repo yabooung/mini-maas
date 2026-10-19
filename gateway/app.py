@@ -237,7 +237,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             if b.api_key:
                 headers["authorization"] = f"Bearer {b.api_key}"
             url = b.base_url.rstrip("/") + path.removeprefix("/v1")
-            metrics.INFLIGHT.labels(backend=b.name).inc()
+            health.request_started(b.name)
             resp = None
             # Defensive: a connection that dies before any response (e.g. a pooled keep-alive socket to
             # a backend that restarted) gets one immediate retry on a fresh connection before we fall
@@ -259,13 +259,13 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
                     resp = None
                     break
             if resp is None:
-                metrics.INFLIGHT.labels(backend=b.name).dec()
+                health.request_finished(b.name)
                 health.report_failure(b.name)
                 fallback_from = fallback_from or b.name
                 continue
             if resp.status_code >= 500:
                 await resp.aclose()
-                metrics.INFLIGHT.labels(backend=b.name).dec()
+                health.request_finished(b.name)
                 health.report_failure(b.name)
                 fallback_from = fallback_from or b.name
                 continue
@@ -307,7 +307,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
                         raise
                     finally:
                         await resp.aclose()
-                        metrics.INFLIGHT.labels(backend=b.name).dec()
+                        health.request_finished(b.name)
                         finalize(rid=rid, key=key, path=path, model_req=model_req, cand=cand,
                                  status=status, stream=True, usage=usage, est_prompt=est_prompt,
                                  completion_text="".join(text), t0=t0, ttft=ttft,
@@ -316,7 +316,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
 
             raw = await resp.aread()
             await resp.aclose()
-            metrics.INFLIGHT.labels(backend=b.name).dec()
+            health.request_finished(b.name)
             usage, text = None, ""
             if resp.status_code == 200:
                 try:

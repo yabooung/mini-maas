@@ -85,6 +85,86 @@ async def test_fallback_on_5xx_and_backend_marked_unhealthy(gw, key, upstream_st
     assert state.health.is_healthy("llama-small") is True
 
 
+@pytest.fixture
+async def gw_probe(upstream_state):
+    """Gateway whose llama-small has the generation probe on (short probe timeout)."""
+    import copy
+
+    import httpx as _httpx
+
+    from gateway.app import create_app
+    from gateway.config import GatewayConfig
+    from gateway.storage import Storage
+    from tests.conftest import CONFIG, make_upstream
+    raw = copy.deepcopy(CONFIG)
+    raw["health"]["generate_timeout_seconds"] = 0.2
+    raw["routing"]["backends"][0]["probe_generate"] = True
+    cfg = GatewayConfig.model_validate(raw)
+    up = _httpx.AsyncClient(transport=_httpx.ASGITransport(app=make_upstream(upstream_state)))
+    st = Storage(":memory:")
+    app = create_app(cfg, client=up, storage=st, run_health_loop=False)
+    async with _httpx.AsyncClient(transport=_httpx.ASGITransport(app=app), base_url="http://gw") as c:
+        yield c, app.state.gw
+    await up.aclose()
+    st.close()
+
+
+async def test_generate_probe_catches_dead_generation_behind_live_models(gw_probe, upstream_state):
+    """2026-10-18: /models answered 200 while every completion failed. The /models probe alone must
+    not mark such a backend healthy again; only a working generation does."""
+    c, state = gw_probe
+    plain, _ = state.storage.create_key("service")
+    upstream_state.gen_broken.add("llama-small")
+    await state.health.probe_once()
+    assert state.health.is_healthy("llama-small") is False
+    snap = state.health.snapshot()["llama-small"]
+    assert snap["consecutive_failures"] == 0 and snap["consecutive_generate_failures"] >= 1
+    r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+    assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium"
+    # repeated /models successes do not restore it
+    for _ in range(3):
+        await state.health._probe_models()
+    assert state.health.is_healthy("llama-small") is False
+    # generation works again -> restored
+    upstream_state.gen_broken.clear()
+    await state.health.probe_once()
+    assert state.health.is_healthy("llama-small") is True
+
+
+async def test_generate_probe_times_out_on_hung_generation(gw_probe, upstream_state):
+    _, state = gw_probe
+    upstream_state.gen_hang.add("llama-small")
+    await state.health.probe_once()  # bounded by generate_timeout_seconds=0.2, not the 30 s hang
+    assert state.health.is_healthy("llama-small") is False
+    assert state.health.is_healthy("llama-medium") is True  # not opted in: /models probe only
+
+
+async def test_generate_probe_skipped_while_backend_serves_a_request(gw_probe, upstream_state):
+    """A busy MLX server answers nothing until the running prefill ends; the probe must not call
+    that a failure. The in-flight request's own outcome decides instead."""
+    _, state = gw_probe
+    upstream_state.gen_hang.add("llama-small")
+    state.health.request_started("llama-small")
+    n = len(upstream_state.calls)
+    await state.health.probe_once()
+    assert state.health.is_healthy("llama-small") is True
+    assert not [x for x in upstream_state.calls[n:] if x["host"] == "llama-small"]  # not probed
+    state.health.request_finished("llama-small")
+    await state.health.probe_once()
+    assert state.health.is_healthy("llama-small") is False
+
+
+async def test_request_failure_on_probed_backend_not_cleared_by_models_probe(gw_probe, upstream_state):
+    c, state = gw_probe
+    plain, _ = state.storage.create_key("service")
+    upstream_state.gen_broken.add("llama-small")
+    r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+    assert r.headers["X-MMaaS-Backend"] == "llama-medium"
+    assert state.health.is_healthy("llama-small") is False
+    await state.health._probe_models()  # the old rule restored it here
+    assert state.health.is_healthy("llama-small") is False
+
+
 async def test_pinned_key_never_falls_back(gw, upstream_state):
     c, state = gw
     plain, rec = state.storage.create_key("experiment", backends=["llama-small"])

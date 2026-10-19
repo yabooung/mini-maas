@@ -3,6 +3,7 @@ in-process via httpx.ASGITransport — no sockets, no real models."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 
@@ -21,6 +22,8 @@ class UpstreamState:
     down: set[str] = field(default_factory=set)      # virtual hosts returning 503
     send_usage: bool = True                          # include `usage` in responses
     calls: list[dict] = field(default_factory=list)  # (host, body) log
+    gen_broken: set[str] = field(default_factory=set)  # GET /models still 200, completions 503
+    gen_hang: set[str] = field(default_factory=set)    # GET /models still 200, completions never answer
 
 
 def make_upstream(state: UpstreamState) -> FastAPI:
@@ -39,7 +42,9 @@ def make_upstream(state: UpstreamState) -> FastAPI:
         host = request.headers["host"]
         body = await request.json()
         state.calls.append({"host": host, "body": body})
-        if host in state.down:
+        if host in state.gen_hang:
+            await asyncio.sleep(30)  # longer than any test timeout
+        if host in state.down or host in state.gen_broken:
             return JSONResponse({"error": "down"}, status_code=503)
         model = body["model"]
         if body.get("stream"):

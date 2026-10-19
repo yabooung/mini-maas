@@ -3,6 +3,13 @@
 Probes GET {base_url}/models every `interval_seconds`. A backend is unhealthy after
 `unhealthy_after` consecutive failures; a single success restores it. The proxy also
 reports failures directly so fallback happens faster than the probe interval.
+
+Backends with `probe_generate: true` are also probed with a 1-token chat completion every
+`generate_interval_seconds`. For them failures are tracked on the generation side: proxied
+request failures and failed generation probes count, and only a successful generation (probe or
+proxied request) clears them. A GET /models success then only proves the HTTP layer is up — on
+2026-10-18 an MLX server kept answering /models while its generation thread was dead, so the old
+rule restored it every 5 s and requests hung for the full 1800 s timeout.
 """
 
 from __future__ import annotations
@@ -21,10 +28,14 @@ class HealthMonitor:
         self._backends = {b.name: b for b in backends}
         self._cfg = cfg
         self._client = client
-        self._failures: dict[str, int] = {b.name: 0 for b in backends}
+        self._failures: dict[str, int] = {b.name: 0 for b in backends}       # GET /models side
+        self._gen_failures: dict[str, int] = {b.name: 0 for b in backends}   # generation side
+        self._inflight: dict[str, int] = {b.name: 0 for b in backends}       # requests proxied right now
         self._healthy: dict[str, bool] = {b.name: True for b in backends}  # optimistic until first probe
         self._last_probe: dict[str, float] = {}
+        self._last_gen_probe: dict[str, float] = {}
         self._task: asyncio.Task | None = None
+        self._gen_task: asyncio.Task | None = None
 
     # ---- state ------------------------------------------------------------
 
@@ -32,45 +43,98 @@ class HealthMonitor:
         return self._healthy.get(name, False)
 
     def snapshot(self) -> dict[str, dict]:
-        return {
-            n: {"healthy": self._healthy[n], "consecutive_failures": self._failures[n],
-                "last_probe": self._last_probe.get(n)}
-            for n in self._backends
-        }
+        out = {}
+        for n, b in self._backends.items():
+            out[n] = {"healthy": self._healthy[n], "consecutive_failures": self._failures[n],
+                      "last_probe": self._last_probe.get(n)}
+            if b.probe_generate:
+                out[n]["consecutive_generate_failures"] = self._gen_failures[n]
+                out[n]["last_generate_probe"] = self._last_gen_probe.get(n)
+        return out
 
     def report_failure(self, name: str) -> None:
-        self._failures[name] = self._failures.get(name, 0) + 1
-        if self._failures[name] >= self._cfg.unhealthy_after:
-            self._set(name, False)
+        """A proxied request to `name` failed (connection error, timeout or 5xx)."""
+        b = self._backends.get(name)
+        side = self._gen_failures if b is not None and b.probe_generate else self._failures
+        side[name] = side.get(name, 0) + 1
+        self._update(name)
 
     def report_success(self, name: str) -> None:
+        """A proxied request to `name` got a response — generation works, so clear both sides."""
         self._failures[name] = 0
-        self._set(name, True)
+        self._gen_failures[name] = 0
+        self._update(name)
 
-    def _set(self, name: str, ok: bool) -> None:
+    def request_started(self, name: str) -> None:
+        self._inflight[name] = self._inflight.get(name, 0) + 1
+        metrics.INFLIGHT.labels(backend=name).inc()
+
+    def request_finished(self, name: str) -> None:
+        self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
+        metrics.INFLIGHT.labels(backend=name).dec()
+
+    def _update(self, name: str) -> None:
+        n = self._cfg.unhealthy_after
+        ok = self._failures.get(name, 0) < n and self._gen_failures.get(name, 0) < n
         self._healthy[name] = ok
         metrics.BACKEND_HEALTHY.labels(backend=name).set(1 if ok else 0)
 
     # ---- probing ----------------------------------------------------------
 
-    async def probe_once(self) -> None:
+    async def _probe_models(self) -> None:
         async def one(b: BackendCfg) -> None:
             self._last_probe[b.name] = time.time()
             try:
                 r = await self._client.get(f"{b.base_url.rstrip('/')}/models",
                                            timeout=self._cfg.timeout_seconds)
-                if r.status_code < 500:
-                    self.report_success(b.name)
-                else:
-                    self.report_failure(b.name)
+                ok = r.status_code < 500
             except (httpx.HTTPError, OSError):
-                self.report_failure(b.name)
+                ok = False
+            self._failures[b.name] = 0 if ok else self._failures[b.name] + 1
+            self._update(b.name)
 
         await asyncio.gather(*(one(b) for b in self._backends.values()))
 
+    async def _probe_generate(self, only_due: bool) -> None:
+        now = time.time()
+
+        async def one(b: BackendCfg) -> None:
+            self._last_gen_probe[b.name] = time.time()
+            body = {"model": b.models[0], "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 1, "temperature": 0, "stream": False}
+            headers = {"authorization": f"Bearer {b.api_key}"} if b.api_key else {}
+            t = self._cfg.generate_timeout_seconds
+            try:
+                # wait_for bounds the whole call: httpx's read timeout restarts per chunk.
+                r = await asyncio.wait_for(self._client.post(
+                    f"{b.base_url.rstrip('/')}/chat/completions", json=body, headers=headers, timeout=t), t)
+                ok = r.status_code < 500
+            except (httpx.HTTPError, OSError, asyncio.TimeoutError):
+                ok = False
+            self._gen_failures[b.name] = 0 if ok else self._gen_failures[b.name] + 1
+            self._update(b.name)
+
+        # Skip a backend while it serves a proxied request: an MLX server answers nothing until the
+        # running prompt's prefill ends (measured 2026-10-19: a 1-token probe waited 70.5 s behind a
+        # ~9k-char prompt), so a probe would mark a busy-but-fine backend down. That request's own
+        # outcome is reported instead (report_success / report_failure).
+        due = [b for b in self._backends.values() if b.probe_generate and b.models
+               and self._inflight.get(b.name, 0) == 0 and (
+                   not only_due or now - self._last_gen_probe.get(b.name, 0.0) >= self._cfg.generate_interval_seconds)]
+        await asyncio.gather(*(one(b) for b in due))
+
+    async def probe_once(self) -> None:
+        """Probe everything now (startup, tests): /models for all, generation for opted-in backends."""
+        await self._probe_models()
+        await self._probe_generate(only_due=False)
+
     async def _loop(self) -> None:
         while True:
-            await self.probe_once()
+            await self._probe_models()
+            # Generation probes can take up to generate_timeout_seconds; run them beside the loop so a
+            # hung backend never delays the 5 s /models probes of the others.
+            if self._gen_task is None or self._gen_task.done():
+                self._gen_task = asyncio.create_task(self._probe_generate(only_due=True))
             await asyncio.sleep(self._cfg.interval_seconds)
 
     def start(self) -> None:
@@ -78,10 +142,11 @@ class HealthMonitor:
             self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        for t in (self._task, self._gen_task):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        self._task = self._gen_task = None
