@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 
 import httpx
 
@@ -38,7 +39,8 @@ def _auth_headers(b: BackendCfg) -> dict[str, str]:
 
 
 class HealthMonitor:
-    def __init__(self, backends: list[BackendCfg], cfg: HealthCfg, client: httpx.AsyncClient):
+    def __init__(self, backends: list[BackendCfg], cfg: HealthCfg, client: httpx.AsyncClient,
+                 drain_source: Callable[[], dict[str, dict]] | None = None):
         self._backends = {b.name: b for b in backends}
         self._cfg = cfg
         self._client = client
@@ -50,19 +52,46 @@ class HealthMonitor:
         self._last_gen_probe: dict[str, float] = {}
         self._task: asyncio.Task | None = None
         self._gen_task: asyncio.Task | None = None
+        # Drained = taken out of routing on purpose (maintenance, training on its GPU). Separate from
+        # health: probes keep running, so `healthy` stays truthful, and alerts can tell the two apart.
+        self._drain_source = drain_source
+        self._drained: dict[str, dict] = {}
 
     # ---- state ------------------------------------------------------------
 
     def is_healthy(self, name: str) -> bool:
         return self._healthy.get(name, False)
 
+    def is_drained(self, name: str) -> bool:
+        return name in self._drained
+
+    def is_available(self, name: str) -> bool:
+        """May receive new requests: healthy and not drained."""
+        return self.is_healthy(name) and not self.is_drained(name)
+
+    def refresh_drained(self) -> None:
+        """Re-read the drain list (called every probe tick, so a CLI drain takes effect within one interval)."""
+        if self._drain_source is None:
+            return
+        try:
+            drained = self._drain_source()
+        except Exception:  # ledger briefly locked/unreadable: keep the last known state
+            return
+        self._drained = {n: v for n, v in drained.items() if n in self._backends}
+        for n in self._backends:
+            metrics.BACKEND_DRAINED.labels(backend=n).set(1 if n in self._drained else 0)
+
     def snapshot(self) -> dict[str, dict]:
         out = {}
         for n, b in self._backends.items():
-            out[n] = {"healthy": self._healthy[n], "consecutive_failures": self._failures[n],
-                      "last_probe": self._last_probe.get(n)}
+            d = self._drained.get(n)
+            out[n] = {"healthy": self._healthy.get(n, False), "drained": d is not None,
+                      "inflight": self._inflight.get(n, 0),
+                      "consecutive_failures": self._failures.get(n, 0), "last_probe": self._last_probe.get(n)}
+            if d is not None:
+                out[n]["drain_reason"], out[n]["drained_since"] = d.get("reason"), d.get("since")
             if b.probe_generate:
-                out[n]["consecutive_generate_failures"] = self._gen_failures[n]
+                out[n]["consecutive_generate_failures"] = self._gen_failures.get(n, 0)
                 out[n]["last_generate_probe"] = self._last_gen_probe.get(n)
         return out
 
@@ -104,10 +133,10 @@ class HealthMonitor:
                 ok = probe_ok(r.status_code)
             except (httpx.HTTPError, OSError):
                 ok = False
-            self._failures[b.name] = 0 if ok else self._failures[b.name] + 1
+            self._failures[b.name] = 0 if ok else self._failures.get(b.name, 0) + 1
             self._update(b.name)
 
-        await asyncio.gather(*(one(b) for b in self._backends.values()))
+        await asyncio.gather(*(one(b) for b in list(self._backends.values())))
 
     async def _probe_generate(self, only_due: bool) -> None:
         now = time.time()
@@ -125,7 +154,7 @@ class HealthMonitor:
                 ok = probe_ok(r.status_code)
             except (httpx.HTTPError, OSError, asyncio.TimeoutError):
                 ok = False
-            self._gen_failures[b.name] = 0 if ok else self._gen_failures[b.name] + 1
+            self._gen_failures[b.name] = 0 if ok else self._gen_failures.get(b.name, 0) + 1
             self._update(b.name)
 
         # Skip a backend while it serves a proxied request: an MLX server answers nothing until the
@@ -139,11 +168,13 @@ class HealthMonitor:
 
     async def probe_once(self) -> None:
         """Probe everything now (startup, tests): /models for all, generation for opted-in backends."""
+        self.refresh_drained()
         await self._probe_models()
         await self._probe_generate(only_due=False)
 
     async def _loop(self) -> None:
         while True:
+            self.refresh_drained()
             await self._probe_models()
             # Generation probes can take up to generate_timeout_seconds; run them beside the loop so a
             # hung backend never delays the 5 s /models probes of the others.

@@ -379,6 +379,72 @@ def test_backend_key_from_environment(monkeypatch):
         GatewayConfig.model_validate(raw)  # fail at startup, not with 401s later
 
 
+# ---- drain (maintenance) -----------------------------------------------------
+
+async def test_drained_backend_gets_no_new_requests_but_keeps_being_probed(gw, key, upstream_state):
+    c, state = gw
+    plain, _ = key
+    pinned, _ = state.storage.create_key("experiment", backends=["llama-small"])
+    state.storage.drain_backend("llama-small", "training")
+    state.health.refresh_drained()                       # the probe loop does this every tick
+    n = len(upstream_state.calls)
+    r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+    assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium"
+    assert all(x["host"] != "llama-small" for x in upstream_state.calls[n:])
+    assert r.headers.get("X-MMaaS-Backend") and not state.storage.usage_rows(0)[-1]["fallback_from"]
+    r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(pinned))
+    assert r.status_code == 503 and "drained" in r.json()["error"]["message"]
+    ids = {m["id"] for m in (await c.get("/v1/models")).json()["data"]}
+    assert "qwen2.5-0.5b" not in ids and "fast" in ids
+    snap = (await c.get("/readyz")).json()["backends"]["llama-small"]
+    assert snap["drained"] is True and snap["drain_reason"] == "training" and snap["healthy"] is True
+    body = (await c.get("/metrics")).text
+    assert 'mmaas_backend_drained{backend="llama-small"} 1.0' in body
+    assert 'mmaas_backend_healthy{backend="llama-small"} 1.0' in body  # health stays truthful
+    assert state.storage.undrain_backend("llama-small")
+    state.health.refresh_drained()
+    r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(pinned))
+    assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-small"
+
+
+async def test_readyz_503_when_every_backend_is_drained(gw):
+    c, state = gw
+    for n in ("llama-small", "llama-medium"):
+        state.storage.drain_backend(n)
+    state.health.refresh_drained()
+    assert (await c.get("/readyz")).status_code == 503
+
+
+def test_cli_backends_drain_list_undrain(tmp_path, capsys):
+    import copy
+
+    import yaml
+
+    from gateway.cli import main
+    from gateway.storage import Storage
+    from tests.conftest import CONFIG
+    raw = copy.deepcopy(CONFIG)
+    raw["storage"]["sqlite_path"] = str(tmp_path / "gw.db")
+    cfgp = tmp_path / "gateway.yaml"
+    cfgp.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    off = ["--url", "http://127.0.0.1:9"]                # no gateway running: list still works
+    assert main(["--config", str(cfgp), "backends", "drain", "llama-small", "--reason", "training"]) == 0
+    st = Storage(tmp_path / "gw.db")
+    assert st.drained_backends()["llama-small"]["reason"] == "training"
+    st.close()
+    capsys.readouterr()
+    assert main(["--config", str(cfgp), "backends", "list", *off]) == 0
+    out = capsys.readouterr().out
+    assert "llama-small" in out and "DRAINED" in out and "(training)" in out
+    assert main(["--config", str(cfgp), "backends", "drain", "llama-small", "--wait", "0.5", *off]) == 1
+    with pytest.raises(SystemExit, match="unknown backend"):
+        main(["--config", str(cfgp), "backends", "drain", "nope"])
+    assert main(["--config", str(cfgp), "backends", "undrain", "llama-small"]) == 0
+    st = Storage(tmp_path / "gw.db")
+    assert st.drained_backends() == {}
+    st.close()
+
+
 async def test_all_backends_down_502_and_readyz_503(gw, key, upstream_state):
     c, state = gw
     plain, _ = key

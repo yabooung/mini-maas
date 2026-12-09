@@ -82,7 +82,11 @@ class Router:
         if not fits:
             raise RouteError(413, f"input of ~{input_tokens} tokens exceeds every backend serving "
                                   f"'{requested_model}'")
-        healthy = [c for c in fits if self._health.is_healthy(c.backend.name)]
+        open_ = [c for c in fits if not self._health.is_drained(c.backend.name)]
+        if not open_:
+            names = ", ".join(sorted({c.backend.name for c in fits}))
+            raise RouteError(503, f"'{requested_model}' is served only by backends drained for maintenance: {names}")
+        healthy = [c for c in open_ if self._health.is_healthy(c.backend.name)]
         if not healthy:
             raise RouteError(503, f"no healthy backend for '{requested_model}'")
         return healthy
@@ -90,7 +94,7 @@ class Router:
     def served_models(self) -> list[dict]:
         out: dict[str, set[str]] = {}
         for b in self._cfg.backends:
-            if not self._health.is_healthy(b.name):
+            if not self._health.is_available(b.name):
                 continue
             for n in b.served_names:
                 out.setdefault(n, set()).add(b.name)

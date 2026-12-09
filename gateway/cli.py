@@ -1,4 +1,4 @@
-"""`mmaas` command line: key management, usage reports, serve."""
+"""`mmaas` command line: key management, usage reports, backend drain, serve."""
 
 from __future__ import annotations
 
@@ -18,6 +18,22 @@ def _since(spec: str) -> float:
         raise SystemExit(f"bad --since '{spec}' (use e.g. 30m, 24h, 7d)")
     n, unit = int(m.group(1)), m.group(2)
     return time.time() - n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+
+
+def _gateway_state(url: str) -> dict | None:
+    """The running gateway's /readyz snapshot (health, drain, requests in flight), or None if unreachable."""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/readyz", timeout=5) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:  # 503 = nothing ready; the body still carries the snapshot
+        try:
+            return json.load(e)
+        except ValueError:
+            return None
+    except (OSError, ValueError):
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -41,6 +57,19 @@ def main(argv: list[str] | None = None) -> int:
     kb = keys.add_parser("set-backends")
     kb.add_argument("--id", type=int, required=True)
     kb.add_argument("--backends", default="", help="comma-separated; empty = unrestricted")
+
+    bk = sub.add_parser("backends", help="show backends; drain one for maintenance").add_subparsers(
+        dest="bcmd", required=True)
+    bl = bk.add_parser("list")
+    bd = bk.add_parser("drain", help="route no new requests to a backend (requests in flight finish)")
+    bd.add_argument("name")
+    bd.add_argument("--reason", help="shown in `backends list` and /readyz, e.g. 'training until 18:00'")
+    bd.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                    help="then wait until the running gateway reports it drained with 0 requests in flight")
+    bu = bk.add_parser("undrain", help="put a drained backend back into routing")
+    bu.add_argument("name")
+    for x in (bl, bd):
+        x.add_argument("--url", help="running gateway (default http://127.0.0.1:<listen.port>)")
 
     us = sub.add_parser("usage")
     us.add_argument("--since", default="24h")
@@ -95,6 +124,42 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"key {a.id}: backends={','.join(bes) if bes else 'any'}" if ok else "no key with that id")
             elif a.kcmd == "revoke":
                 print("revoked" if st.revoke_key(a.id) else "no active key with that id")
+        elif a.cmd == "backends":
+            names = [b.name for b in cfg.routing.backends]
+            url = getattr(a, "url", None) or f"http://127.0.0.1:{cfg.listen.port}"
+            if a.bcmd in ("drain", "undrain") and a.name not in names:
+                raise SystemExit(f"unknown backend '{a.name}' (config has: {', '.join(names)})")
+            if a.bcmd == "list":
+                live = (_gateway_state(url) or {}).get("backends", {})
+                drained = st.drained_backends()
+                for b in sorted(cfg.routing.backends, key=lambda b: b.priority):
+                    s = live.get(b.name)
+                    health = ("up" if s["healthy"] else "down") if s else "?"
+                    d = drained.get(b.name)
+                    since = time.strftime("%Y-%m-%d %H:%M", time.localtime(d["since"])) if d else ""
+                    state = f"DRAINED since {since} ({d['reason'] or '-'})" if d else "in service"
+                    print(f"{b.name:<16}priority={b.priority:<5}{health:<6}"
+                          f"inflight={s.get('inflight', '?') if s else '?':<5}{state}")
+            elif a.bcmd == "drain":
+                st.drain_backend(a.name, a.reason)
+                print(f"{a.name}: drained — no new requests from the next health tick "
+                      f"(within {cfg.health.interval_seconds:g} s); requests in flight finish")
+                if a.wait:
+                    deadline = time.time() + a.wait
+                    while True:
+                        s = ((_gateway_state(url) or {}).get("backends") or {}).get(a.name)
+                        if s and s.get("drained") and s.get("inflight", 0) == 0:
+                            print(f"{a.name}: 0 requests in flight — safe to stop it")
+                            break
+                        if time.time() > deadline:
+                            left = s.get("inflight", "?") if s else "? (gateway unreachable)"
+                            print(f"{a.name}: still {left} in flight after {a.wait:g} s; drain stays on",
+                                  file=sys.stderr)
+                            return 1
+                        time.sleep(1)
+            elif a.bcmd == "undrain":
+                ok = st.undrain_backend(a.name)
+                print(f"{a.name}: back in routing once healthy" if ok else f"{a.name} was not drained")
         elif a.cmd == "usage":
             rows = st.usage_report(_since(a.since), a.by)
             if a.json:

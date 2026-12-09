@@ -5,10 +5,20 @@ groups:
   - name: mmaas
     rules:
       - alert: BackendUnhealthy
-        expr: mmaas_backend_healthy == 0
+        # a drained backend (maintenance, training on its GPU) is down on purpose: not paged
+        expr: mmaas_backend_healthy == 0 unless on (backend) mmaas_backend_drained == 1
         for: 30s
         labels: { severity: critical }
         annotations: { summary: "backend {{ $labels.backend }} failing health checks" }
+      - alert: BackendDrainedLong
+        expr: mmaas_backend_drained == 1
+        for: 24h
+        labels: { severity: warning }
+        annotations: { summary: "backend {{ $labels.backend }} drained for over 24 h — undrain it when the work is done (mmaas backends undrain)" }
+      - alert: UpstreamAuthFailed
+        expr: increase(mmaas_upstream_auth_failed_total[10m]) > 0
+        labels: { severity: critical }
+        annotations: { summary: "backend {{ $labels.backend }} rejects the gateway's key (401/403) — check its api_key / api_key_env" }
       - alert: LatencyP95High
         expr: histogram_quantile(0.95, sum by (le, backend) (rate(mmaas_request_latency_seconds_bucket[5m]))) > 8
         for: 2m

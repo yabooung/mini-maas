@@ -99,9 +99,10 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     client = client or httpx.AsyncClient(timeout=None)
     storage = storage or Storage(cfg.storage.sqlite_path)
     load_static_keys(cfg, storage)
-    health = HealthMonitor(cfg.routing.backends, cfg.health, client)
+    health = HealthMonitor(cfg.routing.backends, cfg.health, client, drain_source=storage.drained_backends)
     for b in cfg.routing.backends:
         metrics.BACKEND_HEALTHY.labels(backend=b.name).set(1)
+    health.refresh_drained()
     state = GatewayState(
         cfg=cfg, storage=storage, limiter=TokenBucketLimiter(), client=client, health=health,
         router=Router(cfg.routing, health), log=RequestLogger(cfg.logging.meta_log, cfg.logging.body_log),
@@ -132,7 +133,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     @app.get("/readyz")
     async def readyz():
         snap = health.snapshot()
-        if any(v["healthy"] for v in snap.values()):
+        if any(v["healthy"] and not v["drained"] for v in snap.values()):
             return {"ready": True, "backends": snap}
         return JSONResponse({"ready": False, "backends": snap}, status_code=503)
 

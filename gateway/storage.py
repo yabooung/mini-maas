@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS usage (
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 CREATE INDEX IF NOT EXISTS usage_key ON usage(key_id, ts);
+CREATE TABLE IF NOT EXISTS backend_drain (
+    name        TEXT PRIMARY KEY,
+    reason      TEXT,
+    since       REAL NOT NULL
+);
 """
 
 
@@ -181,6 +186,27 @@ class Storage:
                 (time.time(), key_id))
             self._conn.commit()
         return cur.rowcount == 1
+
+    # ---- backend maintenance (drain) ----------------------------------------
+
+    def drain_backend(self, name: str, reason: str | None = None) -> None:
+        """Take a backend out of routing (maintenance, a training run on its GPU). Kept in the ledger, so
+        `mmaas backends drain` run in another process reaches the running gateway and survives restarts."""
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO backend_drain(name, reason, since) VALUES (?,?,?)",
+                               (name, reason, time.time()))
+            self._conn.commit()
+
+    def undrain_backend(self, name: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM backend_drain WHERE name=?", (name,))
+            self._conn.commit()
+        return cur.rowcount == 1
+
+    def drained_backends(self) -> dict[str, dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT name, reason, since FROM backend_drain").fetchall()
+        return {r["name"]: {"reason": r["reason"], "since": r["since"]} for r in rows}
 
     @staticmethod
     def _row_to_key(row: sqlite3.Row) -> KeyRecord:
