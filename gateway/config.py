@@ -43,6 +43,7 @@ class HealthCfg(BaseModel):
 
 class RateLimitCfg(BaseModel):
     default_per_minute: int = 60
+    quota_utc_offset_hours: float = 9.0  # daily/monthly token quotas reset at local midnight (KST by default)
 
 
 class BackendCfg(BaseModel):

@@ -18,6 +18,9 @@ health:
 
 ratelimit:
   default_per_minute: 60                # per API key; overridable per key
+  # quota_utc_offset_hours: 9           # daily/monthly token quotas reset at local midnight (default KST).
+  # Other per-key limits (concurrent requests, tokens/min, day/month tokens, expiry) are set per key:
+  #   mmaas keys set-limits --id N --concurrent 4 --tpm 200000 --daily-tokens 5000000 --expires 2027-06-30
 
 routing:
   # Rules are checked in order. A request is sent to the first healthy backend whose

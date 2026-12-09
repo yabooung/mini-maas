@@ -31,6 +31,7 @@ Status (2026-12): in production; unit tests and `kustomize build` pass in CI. Th
 |---|---|
 | Auth | `Authorization: Bearer mm-…`; keys stored as SHA-256; per-key IP/CIDR allowlist; revocation |
 | Rate limit | token bucket per key (capacity = N/min), `429` + `Retry-After` |
+| Key limits | per key, all optional, changed live with `mmaas keys set-limits` (read from the key's row on every request): requests in flight (`concurrency_limited`, held until a stream's last byte), tokens per minute (`tokens_rate_limited`), tokens per day and per month (`quota_exceeded`, `Retry-After` = until local midnight / the 1st; totals come from the ledger, so a restart forgets nothing), expiry date (`401 key_expired`); `mmaas keys show` prints limits and use |
 | Metering | prompt/completion tokens from the backend's `usage` (streaming via `stream_options.include_usage`); if a backend sends none, counts are **estimated and flagged** (`usage_estimated=1`) so billing drift is visible, not silent |
 | Routing | requested model/alias → candidate backends ordered by priority; backends whose context is too small for the (estimated) input are skipped; `413` above a hard limit |
 | Queue | per-backend `max_concurrency` (requests the gateway keeps in flight to it); when the preferred backend is full a request overflows to the next one, else waits in one queue ordered by key tier (`service` < `test` < `dev`, set per key) then arrival; `accept_overflow: false` keeps a slow last-resort backend for outages only; `503 queue_timeout` + `Retry-After` after `queue_timeout_seconds`; the slot is held until the stream ends and freed on every exit path, client gone included |
@@ -72,7 +73,7 @@ curl -s localhost:18000/v1/chat/completions -H "Authorization: Bearer $(head -1 
 Tests (no models needed — a fake upstream is driven in-process):
 
 ```bash
-pip install -e .[dev] && pytest -q      # 47 tests: auth, IP, rate limit, routing, fallback, recovery, key pinning, static keys, cache salt, generation probe, backend keys, drain, live reload, queue (caps, overflow, tiers, timeout, slot release), metering, streaming, tools, metrics
+pip install -e .[dev] && pytest -q      # 52 tests: auth, IP, rate limit, key limits (concurrency, tokens/min, day/month quota, expiry), routing, fallback, recovery, key pinning, static keys, cache salt, generation probe, backend keys, drain, live reload, queue (caps, overflow, tiers, timeout, slot release), metering, streaming, tools, metrics
 ```
 
 ## Measurements
@@ -124,6 +125,7 @@ push / PR ─▶ ci.yml (ubuntu-latest)                     deploy: deploy/vm/de
 * **Fallback only before the first byte.** Once a streamed response has started, the client has state; the gateway finishes or fails that stream rather than silently switching models mid-answer.
 * **An upstream `401` is the gateway's fault.** The caller's key is checked at the gateway and never forwarded, so a backend that answers `401`/`403` is rejecting the gateway's own key: that backend is broken, the request falls back, and the caller gets `502`/`503` — never a `401` it cannot fix.
 * **Queue at the gateway, not in the server.** A server queue is first come first served and cannot see key tiers or the other servers; the gateway can. Caps are per gateway process (one replica).
+* **Token limits count finished requests.** Admission checks the tokens already used in the window, so one large request can overshoot once and the next one waits; the concurrency limit bounds how many can be in flight meanwhile. Checking an estimate up front would refuse requests the backend could have served.
 * **A slot is a lease.** It is released exactly once on every exit path. Starlette never starts a streaming body when sending the headers fails, so cleanup in the body generator alone leaked the slot of a client that left before the first byte — with a cap of 1 that blocks the backend until restart (caught by a test that fails without the lease).
 * **Drained is not unhealthy.** Maintenance is a decision, failure is a fact; keeping them apart lets probes stay truthful while alerts stay quiet for planned work.
 * **Health is reported from the data path, not just the probe.** A `5xx`/connect failure marks the backend immediately; the probe only restores it. This keeps the fallback window at one request, not one probe interval.
@@ -134,7 +136,7 @@ push / PR ─▶ ci.yml (ubuntu-latest)                     deploy: deploy/vm/de
 
 ```
 gateway/     app.py (proxy) · auth.py · router.py · health.py · ratelimit.py · storage.py · metrics.py · reqlog.py · cli.py
-tests/       in-process fake upstream (virtual hosts, held responses) + 47 tests
+tests/       in-process fake upstream (virtual hosts, held responses) + 52 tests
 deploy/      compose/ · k8s/ (kustomize, kind, grafana dashboard + provisioning) · prometheus-alerts.yml
 bench/       loadgen.py · analyze_loadgen.py · rolling_update.sh · llama_bench.py · run_llama_matrix.sh · qa_small.jsonl · report.py
 ```

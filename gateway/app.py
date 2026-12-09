@@ -22,6 +22,7 @@ from . import metrics
 from .auth import require_key
 from .config import GatewayConfig, load_config
 from .health import UPSTREAM_AUTH_FAILED, HealthMonitor, status_error
+from .limits import KeyLimits, LimitExceeded
 from .ratelimit import TokenBucketLimiter
 from .reqlog import RequestLogger
 from .router import Candidate, RouteError, Router, estimate_request_tokens, estimate_tokens
@@ -69,12 +70,17 @@ class _LeasedStream(StreamingResponse):
     def __init__(self, content, lease: _Lease, **kw):
         super().__init__(content, **kw)
         self._lease = lease
+        self.after_close: list[Callable[[], None]] = []
 
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._lease.close()
+            try:
+                await self._lease.close()
+            finally:
+                for fn in self.after_close:
+                    fn()
 
 
 @dataclass
@@ -87,6 +93,7 @@ class GatewayState:
     router: Router
     log: RequestLogger
     scheduler: Scheduler
+    limits: KeyLimits
 
 
 def _error(status: int, message: str, kind: str, rid: str, **headers: str) -> JSONResponse:
@@ -159,6 +166,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         cfg=cfg, storage=storage, limiter=TokenBucketLimiter(), client=client, health=health,
         router=Router(cfg.routing, health), log=RequestLogger(cfg.logging.meta_log, cfg.logging.body_log),
         scheduler=Scheduler(cfg.routing.backends, health, cfg.routing.affinity_ttl_seconds),
+        limits=KeyLimits(storage, cfg.ratelimit.quota_utc_offset_hours),
     )
     health.on_tick = state.scheduler.dispatch  # a backend that recovers or is undrained serves waiters
 
@@ -277,6 +285,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             usage_estimated=estimated, latency_ms=latency_ms, ttft_ms=ttft * 1000 if ttft else None,
             fallback_from=fallback_from, queue_ms=round(queue_ms, 1) if queue_ms else None,
         ))
+        state.limits.add_tokens(key.id, p_tok + c_tok)
         lb, lm = backend or "none", model_act or (model_req or "none")
         metrics.REQUESTS.labels(path=path, backend=lb, model=lm, status=str(status)).inc()
         metrics.LATENCY.labels(backend=lb, model=lm).observe(latency_ms / 1000)
@@ -299,6 +308,25 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
     async def llm_proxy(request: Request, key: KeyRecord = Depends(require_key)):
+        """Per-key limits (concurrency, tokens/min, day/month quota) around the proxy. The concurrency place
+        is held until the response is over: for a stream, until the stream ends."""
+        try:
+            state.limits.admit(key)
+        except LimitExceeded as e:
+            rid = request.headers.get("x-request-id") or uuid.uuid4().hex
+            return _error(429, e.message, e.kind, rid, **{"Retry-After": str(e.retry_after)})
+        try:
+            resp = await _llm_proxy(request, key)
+        except BaseException:
+            state.limits.leave(key.id)
+            raise
+        if isinstance(resp, _LeasedStream):
+            resp.after_close.append(lambda: state.limits.leave(key.id))
+        else:
+            state.limits.leave(key.id)
+        return resp
+
+    async def _llm_proxy(request: Request, key: KeyRecord):
         t0 = time.perf_counter()
         rid = request.headers.get("x-request-id") or uuid.uuid4().hex
         path = request.url.path

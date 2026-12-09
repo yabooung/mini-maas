@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import time
 
 from fastapi import HTTPException, Request
 
@@ -54,6 +55,8 @@ async def require_key(request: Request) -> KeyRecord:
         raise _deny(401, "invalid_key", "invalid API key")
     if rec.revoked:
         raise _deny(401, "revoked_key", "API key has been revoked")
+    if rec.expires_at is not None and time.time() >= rec.expires_at:
+        raise _deny(401, "key_expired", "API key has expired")
     ip = client_ip(request, gw.cfg.listen.trust_proxy)
     if not ip_allowed(ip, rec.ip_allow):
         raise _deny(403, "ip_not_allowed", f"client IP {ip} is not allowed for this key")

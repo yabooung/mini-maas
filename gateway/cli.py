@@ -20,6 +20,26 @@ def _since(spec: str) -> float:
     return time.time() - n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
 
 
+def _parse_expiry(spec: str, utc_offset_hours: float) -> float | None:
+    """'never' -> None (no expiry); 'YYYY-MM-DD' -> the end of that day in the quota time zone."""
+    from datetime import datetime, timedelta, timezone
+    if spec.strip().lower() in ("never", "none", "0"):
+        return None
+    day = datetime.strptime(spec.strip(), "%Y-%m-%d").replace(tzinfo=timezone(timedelta(hours=utc_offset_hours)))
+    return (day + timedelta(days=1)).timestamp()
+
+
+def _limits_line(r, default_rpm: int, utc_offset_hours: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    exp = "never"
+    if r.expires_at is not None:
+        tz = timezone(timedelta(hours=utc_offset_hours))
+        exp = datetime.fromtimestamp(r.expires_at, tz).strftime("%Y-%m-%d %H:%M")
+    return (f"key {r.id} {r.name}: tier={r.tier} rpm={r.rate_per_minute or f'default({default_rpm})'} "
+            f"concurrent={r.max_concurrent or '-'} tpm={r.tokens_per_minute or '-'} "
+            f"daily_tokens={r.daily_tokens or '-'} monthly_tokens={r.monthly_tokens or '-'} expires={exp}")
+
+
 def _gateway_state(url: str) -> dict | None:
     """The running gateway's /readyz snapshot (health, drain, requests in flight), or None if unreachable."""
     import urllib.error
@@ -56,6 +76,16 @@ def main(argv: list[str] | None = None) -> int:
     kg.add_argument("--name", required=True)
     kg.add_argument("--rate", type=int)
     kg.add_argument("--backends", help="comma-separated backend names")
+    kl = keys.add_parser("set-limits", help="per-key limits; 0 removes a limit, an option not given is kept")
+    kl.add_argument("--id", type=int, required=True)
+    kl.add_argument("--rpm", type=int, help="requests per minute (0 = gateway default)")
+    kl.add_argument("--concurrent", type=int, help="requests in flight at once")
+    kl.add_argument("--tpm", type=int, help="prompt+completion tokens per minute")
+    kl.add_argument("--daily-tokens", type=int)
+    kl.add_argument("--monthly-tokens", type=int)
+    kl.add_argument("--expires", help="YYYY-MM-DD (end of that day, quota time zone) or 'never'")
+    ks = keys.add_parser("show", help="one key's limits and its token use this minute/day/month")
+    ks.add_argument("--id", type=int, required=True)
     kt = keys.add_parser("set-tier")
     kt.add_argument("--id", type=int, required=True)
     kt.add_argument("--tier", choices=["service", "test", "dev"], required=True)
@@ -152,9 +182,32 @@ def main(argv: list[str] | None = None) -> int:
             elif a.kcmd == "list":
                 for r in st.list_keys():
                     flag = "REVOKED" if r.revoked else "active"
+                    if r.expires_at is not None and not r.revoked and time.time() >= r.expires_at:
+                        flag = "EXPIRED"
                     print(f"{r.id}\t{r.prefix}…\t{r.name}\t{flag}\ttier={r.tier}\trate={r.rate_per_minute or 'default'}"
                           f"\tip={','.join(r.ip_allow) if r.ip_allow else 'any'}"
                           f"\tbackends={','.join(r.backends) if r.backends else 'any'}")
+            elif a.kcmd == "set-limits":
+                lim = {f: v for f, v in (("rate_per_minute", a.rpm), ("max_concurrent", a.concurrent),
+                                         ("tokens_per_minute", a.tpm), ("daily_tokens", a.daily_tokens),
+                                         ("monthly_tokens", a.monthly_tokens)) if v is not None}
+                if a.expires is not None:
+                    lim["expires_at"] = _parse_expiry(a.expires, cfg.ratelimit.quota_utc_offset_hours)
+                if not st.set_limits(a.id, **lim):
+                    print("no key with that id", file=sys.stderr)
+                    return 1
+                print(_limits_line(st.get_key(a.id), cfg.ratelimit.default_per_minute,
+                                   cfg.ratelimit.quota_utc_offset_hours))
+            elif a.kcmd == "show":
+                from .limits import KeyLimits
+                r = st.get_key(a.id)
+                if r is None:
+                    print("no key with that id", file=sys.stderr)
+                    return 1
+                u = KeyLimits(st, cfg.ratelimit.quota_utc_offset_hours).usage(r.id)
+                print(_limits_line(r, cfg.ratelimit.default_per_minute, cfg.ratelimit.quota_utc_offset_hours))
+                print(f"used: day={u['day']} month={u['month']} tokens (ledger; per-minute and in-flight counts live"
+                      " only in the gateway process)")
             elif a.kcmd == "set-tier":
                 print(f"key {a.id}: tier={a.tier}" if st.set_tier(a.id, a.tier) else "no key with that id")
             elif a.kcmd == "set-backends":

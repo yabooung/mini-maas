@@ -14,6 +14,7 @@ TOKENS = Counter("mmaas_tokens_total", "Tokens metered", ["backend", "model", "k
 TOKENS_ESTIMATED = Counter("mmaas_tokens_estimated_rows_total",
                            "Requests whose token counts were estimated (backend sent no usage)",
                            ["backend"])
+KEY_LIMITED = Counter("mmaas_key_limited_total", "Requests refused by a per-key limit", ["key", "reason"])
 RATELIMITED = Counter("mmaas_ratelimited_total", "Requests rejected by rate limit", ["key"])
 AUTH_FAILED = Counter("mmaas_auth_failed_total", "Requests rejected by auth", ["reason"])
 FALLBACKS = Counter("mmaas_fallbacks_total", "Requests re-routed after a backend failure",

@@ -24,7 +24,12 @@ CREATE TABLE IF NOT EXISTS api_keys (
     created_at  REAL NOT NULL,
     revoked_at  REAL,
     backends    TEXT,
-    tier        TEXT
+    tier        TEXT,
+    max_concurrent INTEGER,
+    tokens_per_minute INTEGER,
+    daily_tokens INTEGER,
+    monthly_tokens INTEGER,
+    expires_at  REAL
 );
 CREATE TABLE IF NOT EXISTS usage (
     id          INTEGER PRIMARY KEY,
@@ -66,6 +71,11 @@ class KeyRecord:
     revoked_at: float | None
     backends: tuple[str, ...] | None = None  # None = any backend; else only these (no fallback outside)
     tier: str = "dev"  # queue priority: service < test < dev (unset rows read as dev)
+    max_concurrent: int | None = None     # requests in flight at once (None = no limit)
+    tokens_per_minute: int | None = None  # prompt+completion tokens finished in the last 60 s
+    daily_tokens: int | None = None       # per local day (gateway's quota time zone)
+    monthly_tokens: int | None = None     # per local calendar month
+    expires_at: float | None = None       # epoch seconds; after it the key is refused (401 key_expired)
     key_hash: str = field(default="", repr=False)  # seeds the per-key prefix-cache salt; never logged
 
     @property
@@ -124,6 +134,11 @@ class Storage:
         if "tier" not in cols:  # 2026-12-10: queue priority per key
             self._conn.execute("ALTER TABLE api_keys ADD COLUMN tier TEXT")
             self._conn.commit()
+        for col, typ in (("max_concurrent", "INTEGER"), ("tokens_per_minute", "INTEGER"),
+                         ("daily_tokens", "INTEGER"), ("monthly_tokens", "INTEGER"), ("expires_at", "REAL")):
+            if col not in cols:  # 2026-12-10: per-key limits beyond requests/minute
+                self._conn.execute(f"ALTER TABLE api_keys ADD COLUMN {col} {typ}")
+                self._conn.commit()
         ucols = {r["name"] for r in self._conn.execute("PRAGMA table_info(usage)")}
         if "queue_ms" not in ucols:
             self._conn.execute("ALTER TABLE usage ADD COLUMN queue_ms REAL")
@@ -192,6 +207,34 @@ class Storage:
         assert rec is not None
         return rec
 
+    LIMIT_FIELDS = ("rate_per_minute", "max_concurrent", "tokens_per_minute", "daily_tokens", "monthly_tokens",
+                    "expires_at")
+
+    def set_limits(self, key_id: int, **limits) -> bool:
+        """Set some of LIMIT_FIELDS; a value of None (or 0) removes that limit, a field not given is kept."""
+        bad = set(limits) - set(self.LIMIT_FIELDS)
+        if bad:
+            raise ValueError(f"unknown limit(s): {', '.join(sorted(bad))}")
+        for k, v in limits.items():
+            if v is not None and v < 0:
+                raise ValueError(f"{k} must be >= 0")
+        if not limits:
+            return self.get_key(key_id) is not None
+        cols = ", ".join(f"{k}=?" for k in limits)
+        vals = [v or None for v in limits.values()]
+        with self._lock:
+            cur = self._conn.execute(f"UPDATE api_keys SET {cols} WHERE id=?", (*vals, key_id))
+            self._conn.commit()
+        return cur.rowcount == 1
+
+    def tokens_since(self, key_id: int, since_ts: float) -> int:
+        """Prompt + completion tokens a key used since `since_ts` (indexed on key_id, ts)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage WHERE key_id=? AND ts>=?",
+                (key_id, since_ts)).fetchone()
+        return int(row[0])
+
     def set_tier(self, key_id: int, tier: str) -> bool:
         """Queue priority of a key: service (first) < test < dev (last)."""
         with self._lock:
@@ -247,6 +290,9 @@ class Storage:
             created_at=row["created_at"], revoked_at=row["revoked_at"],
             backends=tuple(be) if be else None,
             tier=row["tier"] or "dev",
+            max_concurrent=row["max_concurrent"], tokens_per_minute=row["tokens_per_minute"],
+            daily_tokens=row["daily_tokens"], monthly_tokens=row["monthly_tokens"],
+            expires_at=row["expires_at"],
             key_hash=row["key_hash"],
         )
 
