@@ -20,5 +20,8 @@ FALLBACKS = Counter("mmaas_fallbacks_total", "Requests re-routed after a backend
                     ["from_backend", "to_backend"])
 CONN_RETRIES = Counter("mmaas_connection_retries_total",
                        "Same-backend retries after a connection died before any response", ["backend"])
+UPSTREAM_AUTH_FAILED = Counter("mmaas_upstream_auth_failed_total",
+                               "Backend rejected the gateway's credentials (401/403): fix its api_key",
+                               ["backend"])
 BACKEND_HEALTHY = Gauge("mmaas_backend_healthy", "1 if backend passes health checks", ["backend"])
 INFLIGHT = Gauge("mmaas_inflight_requests", "Requests currently being proxied", ["backend"])

@@ -23,6 +23,20 @@ from .config import BackendCfg, HealthCfg
 from . import metrics
 
 
+# A backend that rejects the gateway's own credentials is misconfigured, not "up": every proxied
+# request would fail the same way. (Before 2026-12-10 any status < 500 counted as healthy, so a
+# key-protected vLLM answering 401 looked fine and callers got a 401 they could not fix.)
+UPSTREAM_AUTH_FAILED = (401, 403)
+
+
+def probe_ok(status: int) -> bool:
+    return status < 500 and status not in UPSTREAM_AUTH_FAILED
+
+
+def _auth_headers(b: BackendCfg) -> dict[str, str]:
+    return {"authorization": f"Bearer {b.api_key}"} if b.api_key else {}
+
+
 class HealthMonitor:
     def __init__(self, backends: list[BackendCfg], cfg: HealthCfg, client: httpx.AsyncClient):
         self._backends = {b.name: b for b in backends}
@@ -85,9 +99,9 @@ class HealthMonitor:
         async def one(b: BackendCfg) -> None:
             self._last_probe[b.name] = time.time()
             try:
-                r = await self._client.get(f"{b.base_url.rstrip('/')}/models",
+                r = await self._client.get(f"{b.base_url.rstrip('/')}/models", headers=_auth_headers(b),
                                            timeout=self._cfg.timeout_seconds)
-                ok = r.status_code < 500
+                ok = probe_ok(r.status_code)
             except (httpx.HTTPError, OSError):
                 ok = False
             self._failures[b.name] = 0 if ok else self._failures[b.name] + 1
@@ -102,13 +116,13 @@ class HealthMonitor:
             self._last_gen_probe[b.name] = time.time()
             body = {"model": b.models[0], "messages": [{"role": "user", "content": "ping"}],
                     "max_tokens": 1, "temperature": 0, "stream": False}
-            headers = {"authorization": f"Bearer {b.api_key}"} if b.api_key else {}
+            headers = _auth_headers(b)
             t = self._cfg.generate_timeout_seconds
             try:
                 # wait_for bounds the whole call: httpx's read timeout restarts per chunk.
                 r = await asyncio.wait_for(self._client.post(
                     f"{b.base_url.rstrip('/')}/chat/completions", json=body, headers=headers, timeout=t), t)
-                ok = r.status_code < 500
+                ok = probe_ok(r.status_code)
             except (httpx.HTTPError, OSError, asyncio.TimeoutError):
                 ok = False
             self._gen_failures[b.name] = 0 if ok else self._gen_failures[b.name] + 1

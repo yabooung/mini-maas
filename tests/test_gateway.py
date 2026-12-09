@@ -312,6 +312,73 @@ def test_storage_migrates_old_ledger(tmp_path):
     st.close()
 
 
+async def test_backend_rejecting_gateway_key_is_down_not_a_401_for_the_caller(gw, key, upstream_state):
+    """A key-protected backend (vLLM --api-key) that refuses the gateway's key: the caller's own key is
+    fine, so it must not see 401. The gateway falls back, then marks the backend down."""
+    c, state = gw
+    plain, _ = key
+    upstream_state.require_key["llama-small"] = "right-key"   # gateway config has no key for it
+    r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+    assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium"
+    assert state.health.is_healthy("llama-small") is False
+    body = (await c.get("/metrics")).text
+    assert 'mmaas_upstream_auth_failed_total{backend="llama-small"} 1.0' in body
+    # the /models probe alone must not bring it back while the key is still wrong
+    await state.health.probe_once()
+    assert state.health.is_healthy("llama-small") is False
+    # every backend refuses the gateway -> 502 (gateway problem), never 401
+    upstream_state.require_key["llama-medium"] = "other"
+    state.health.report_success("llama-small")
+    r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+    assert r.status_code == 502
+
+
+async def test_probes_and_requests_send_the_backend_key(upstream_state):
+    import copy
+
+    import httpx as _httpx
+
+    from gateway.app import create_app
+    from gateway.config import GatewayConfig
+    from gateway.storage import Storage
+    from tests.conftest import CONFIG, make_upstream
+    raw = copy.deepcopy(CONFIG)
+    raw["routing"]["backends"][0]["api_key"] = "k-small"
+    raw["routing"]["backends"][0]["probe_generate"] = True
+    upstream_state.require_key["llama-small"] = "k-small"
+    cfg = GatewayConfig.model_validate(raw)
+    assert "k-small" not in repr(cfg)  # never printed with the config
+    up = _httpx.AsyncClient(transport=_httpx.ASGITransport(app=make_upstream(upstream_state)))
+    st = Storage(":memory:")
+    app = create_app(cfg, client=up, storage=st, run_health_loop=False)
+    gws = app.state.gw
+    await gws.health.probe_once()
+    assert gws.health.is_healthy("llama-small") is True
+    seen = {a for h, a in upstream_state.auth_seen if h == "llama-small"}
+    assert seen == {"Bearer k-small"}                 # /models and generation probes both carried it
+    plain, _ = st.create_key("svc")
+    async with _httpx.AsyncClient(transport=_httpx.ASGITransport(app=app), base_url="http://gw") as c:
+        r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+    assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-small"
+    assert upstream_state.auth_seen[-1] == ("llama-small", "Bearer k-small")  # not the caller's key
+    await up.aclose()
+    st.close()
+
+
+def test_backend_key_from_environment(monkeypatch):
+    import copy
+
+    from gateway.config import GatewayConfig
+    from tests.conftest import CONFIG
+    raw = copy.deepcopy(CONFIG)
+    raw["routing"]["backends"][0]["api_key_env"] = "MMAAS_TEST_SMALL_KEY"
+    monkeypatch.setenv("MMAAS_TEST_SMALL_KEY", "from-env")
+    assert GatewayConfig.model_validate(raw).routing.backends[0].api_key == "from-env"
+    monkeypatch.delenv("MMAAS_TEST_SMALL_KEY")
+    with pytest.raises(ValueError, match="MMAAS_TEST_SMALL_KEY"):
+        GatewayConfig.model_validate(raw)  # fail at startup, not with 401s later
+
+
 async def test_all_backends_down_502_and_readyz_503(gw, key, upstream_state):
     c, state = gw
     plain, _ = key

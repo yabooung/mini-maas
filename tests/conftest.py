@@ -24,16 +24,27 @@ class UpstreamState:
     calls: list[dict] = field(default_factory=list)  # (host, body) log
     gen_broken: set[str] = field(default_factory=set)  # GET /models still 200, completions 503
     gen_hang: set[str] = field(default_factory=set)    # GET /models still 200, completions never answer
+    require_key: dict[str, str] = field(default_factory=dict)  # host -> key it demands (like vLLM --api-key)
+    auth_seen: list[tuple[str, str | None]] = field(default_factory=list)  # (host, Authorization header)
 
 
 def make_upstream(state: UpstreamState) -> FastAPI:
     app = FastAPI()
+
+    def denied(request: Request) -> bool:
+        host = request.headers["host"]
+        got = request.headers.get("authorization")
+        state.auth_seen.append((host, got))
+        want = state.require_key.get(host)
+        return want is not None and got != f"Bearer {want}"
 
     @app.get("/v1/models")
     async def models(request: Request):
         host = request.headers["host"]
         if host in state.down:
             return JSONResponse({"error": "down"}, status_code=503)
+        if denied(request):
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
         return {"object": "list", "data": []}
 
     @app.post("/v1/chat/completions")
@@ -46,6 +57,8 @@ def make_upstream(state: UpstreamState) -> FastAPI:
             await asyncio.sleep(30)  # longer than any test timeout
         if host in state.down or host in state.gen_broken:
             return JSONResponse({"error": "down"}, status_code=503)
+        if denied(request):
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
         model = body["model"]
         if body.get("stream"):
             def chunks():

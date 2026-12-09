@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ListenCfg(BaseModel):
@@ -47,7 +48,10 @@ class BackendCfg(BaseModel):
     aliases: dict[str, str] = Field(default_factory=dict)
     max_input_tokens: int = 8192
     priority: int = 100
-    api_key: str | None = None  # sent upstream as Bearer if the backend itself requires one
+    api_key: str | None = Field(default=None, repr=False)  # sent upstream as Bearer if the backend requires one
+    # Read the backend key from this environment variable instead of writing it into the YAML
+    # (the config file is copied around; the key should live only in the gateway's env file).
+    api_key_env: str | None = None
     timeout_seconds: float = 120.0
     # Backend honors vLLM's per-request `cache_salt` (prefix-cache isolation). When true the gateway
     # always sets it to a value derived from the caller's key (+ the caller's own salt, if any), so
@@ -56,6 +60,15 @@ class BackendCfg(BaseModel):
     # Also probe with a real 1-token completion (model = models[0]). Then only a successful generation
     # (probe or proxied request) clears failures; a GET /models success alone no longer does.
     probe_generate: bool = False
+
+    @model_validator(mode="after")
+    def _key_from_env(self) -> "BackendCfg":
+        if self.api_key_env and not self.api_key:
+            value = os.environ.get(self.api_key_env, "").strip()
+            if not value:
+                raise ValueError(f"backend '{self.name}': environment variable {self.api_key_env} is unset or empty")
+            self.api_key = value
+        return self
 
     def resolve_model(self, requested: str) -> str | None:
         """Return the backend's own model name for a requested name, or None if unserved."""

@@ -17,7 +17,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from . import metrics
 from .auth import require_key
 from .config import GatewayConfig
-from .health import HealthMonitor
+from .health import UPSTREAM_AUTH_FAILED, HealthMonitor
 from .ratelimit import TokenBucketLimiter
 from .reqlog import RequestLogger
 from .router import Candidate, RouteError, Router, estimate_request_tokens, estimate_tokens
@@ -263,7 +263,11 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
                 health.report_failure(b.name)
                 fallback_from = fallback_from or b.name
                 continue
-            if resp.status_code >= 500:
+            if resp.status_code >= 500 or resp.status_code in UPSTREAM_AUTH_FAILED:
+                # 401/403 here is the backend refusing the gateway's key, never the caller's fault
+                # (the caller's own key is checked above and not forwarded): fall back, answer 502.
+                if resp.status_code in UPSTREAM_AUTH_FAILED:
+                    metrics.UPSTREAM_AUTH_FAILED.labels(backend=b.name).inc()
                 await resp.aclose()
                 health.request_finished(b.name)
                 health.report_failure(b.name)
