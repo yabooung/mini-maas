@@ -317,15 +317,23 @@ async def test_backend_rejecting_gateway_key_is_down_not_a_401_for_the_caller(gw
     fine, so it must not see 401. The gateway falls back, then marks the backend down."""
     c, state = gw
     plain, _ = key
+    from gateway import metrics
+
+    def auth_failures() -> float:
+        return metrics.UPSTREAM_AUTH_FAILED.labels(backend="llama-small")._value.get()
+
     upstream_state.require_key["llama-small"] = "right-key"   # gateway config has no key for it
+    n0 = auth_failures()
     r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
     assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium"
     assert state.health.is_healthy("llama-small") is False
-    body = (await c.get("/metrics")).text
-    assert 'mmaas_upstream_auth_failed_total{backend="llama-small"} 1.0' in body
-    # the /models probe alone must not bring it back while the key is still wrong
+    assert auth_failures() == n0 + 1
+    # the /models probe alone must not bring it back while the key is still wrong — and it says why
     await state.health.probe_once()
     assert state.health.is_healthy("llama-small") is False
+    assert auth_failures() == n0 + 2                       # probes count too: the alert can fire
+    snap = (await c.get("/readyz")).json()["backends"]["llama-small"]
+    assert snap["last_error"] == "HTTP 401 on GET /models (backend rejects the gateway's key)"
     # every backend refuses the gateway -> 502 (gateway problem), never 401
     upstream_state.require_key["llama-medium"] = "other"
     state.health.report_success("llama-small")

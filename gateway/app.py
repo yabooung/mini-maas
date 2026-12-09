@@ -20,7 +20,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from . import metrics
 from .auth import require_key
 from .config import GatewayConfig, load_config
-from .health import UPSTREAM_AUTH_FAILED, HealthMonitor
+from .health import UPSTREAM_AUTH_FAILED, HealthMonitor, status_error
 from .ratelimit import TokenBucketLimiter
 from .reqlog import RequestLogger
 from .router import Candidate, RouteError, Router, estimate_request_tokens, estimate_tokens
@@ -291,6 +291,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             url = b.base_url.rstrip("/") + path.removeprefix("/v1")
             health.request_started(b.name)
             resp = None
+            err: BaseException | None = None
             # Defensive: a connection that dies before any response (e.g. a pooled keep-alive socket to
             # a backend that restarted) gets one immediate retry on a fresh connection before we fall
             # back. Not observed in the compose verification (the fallback seen there was a backend
@@ -302,27 +303,27 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
                 try:
                     resp = await client.send(req, stream=True)
                     break
-                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as e:
+                    err = e
                     if attempt == 1:
                         metrics.CONN_RETRIES.labels(backend=b.name).inc()
                         continue
                     resp = None
-                except (httpx.HTTPError, OSError):
+                except (httpx.HTTPError, OSError) as e:
+                    err = e
                     resp = None
                     break
             if resp is None:
                 health.request_finished(b.name)
-                health.report_failure(b.name)
+                health.report_failure(b.name, f"{path} failed: {type(err).__name__} {err}".strip())
                 fallback_from = fallback_from or b.name
                 continue
             if resp.status_code >= 500 or resp.status_code in UPSTREAM_AUTH_FAILED:
                 # 401/403 here is the backend refusing the gateway's key, never the caller's fault
                 # (the caller's own key is checked above and not forwarded): fall back, answer 502.
-                if resp.status_code in UPSTREAM_AUTH_FAILED:
-                    metrics.UPSTREAM_AUTH_FAILED.labels(backend=b.name).inc()
                 await resp.aclose()
                 health.request_finished(b.name)
-                health.report_failure(b.name)
+                health.report_failure(b.name, status_error(resp.status_code, path), resp.status_code)
                 fallback_from = fallback_from or b.name
                 continue
             health.report_success(b.name)

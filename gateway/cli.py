@@ -172,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
                     state = f"DRAINED since {since} ({d['reason'] or '-'})" if d else "in service"
                     print(f"{b.name:<16}priority={b.priority:<5}{health:<6}"
                           f"inflight={s.get('inflight', '?') if s else '?':<5}{state}")
+                    if s and not s["healthy"] and s.get("last_error"):
+                        print(f"{'':<16}last error: {s['last_error']}")
             elif a.bcmd == "drain":
                 st.drain_backend(a.name, a.reason)
                 print(f"{a.name}: drained — no new requests from the next health tick "

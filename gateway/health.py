@@ -34,6 +34,11 @@ def probe_ok(status: int) -> bool:
     return status < 500 and status not in UPSTREAM_AUTH_FAILED
 
 
+def status_error(status: int, where: str) -> str:
+    s = f"HTTP {status} on {where}"
+    return s + " (backend rejects the gateway's key)" if status in UPSTREAM_AUTH_FAILED else s
+
+
 def _auth_headers(b: BackendCfg) -> dict[str, str]:
     return {"authorization": f"Bearer {b.api_key}"} if b.api_key else {}
 
@@ -56,6 +61,8 @@ class HealthMonitor:
         # health: probes keep running, so `healthy` stays truthful, and alerts can tell the two apart.
         self._drain_source = drain_source
         self._drained: dict[str, dict] = {}
+        # Why the last check or request failed, so an alert can be explained without reading logs.
+        self._last_error: dict[str, dict] = {}
 
     # ---- state ------------------------------------------------------------
 
@@ -90,13 +97,25 @@ class HealthMonitor:
                       "consecutive_failures": self._failures.get(n, 0), "last_probe": self._last_probe.get(n)}
             if d is not None:
                 out[n]["drain_reason"], out[n]["drained_since"] = d.get("reason"), d.get("since")
+            e = self._last_error.get(n)
+            if e is not None:
+                out[n]["last_error"], out[n]["last_error_at"] = e["what"], e["at"]
             if b.probe_generate:
                 out[n]["consecutive_generate_failures"] = self._gen_failures.get(n, 0)
                 out[n]["last_generate_probe"] = self._last_gen_probe.get(n)
         return out
 
-    def report_failure(self, name: str) -> None:
-        """A proxied request to `name` failed (connection error, timeout or 5xx)."""
+    def note_error(self, name: str, what: str, status: int | None = None) -> None:
+        if name not in self._backends:
+            return
+        self._last_error[name] = {"what": what[:300], "at": time.time()}
+        if status in UPSTREAM_AUTH_FAILED:
+            metrics.UPSTREAM_AUTH_FAILED.labels(backend=name).inc()
+
+    def report_failure(self, name: str, what: str | None = None, status: int | None = None) -> None:
+        """A proxied request to `name` failed (connection error, timeout, 5xx or 401/403)."""
+        if what:
+            self.note_error(name, what, status)
         b = self._backends.get(name)
         side = self._gen_failures if b is not None and b.probe_generate else self._failures
         side[name] = side.get(name, 0) + 1
@@ -123,7 +142,7 @@ class HealthMonitor:
         new = {b.name: b for b in backends}
         for n in [n for n in self._backends if n not in new]:
             for d in (self._failures, self._gen_failures, self._healthy, self._last_probe,
-                      self._last_gen_probe, self._drained):
+                      self._last_gen_probe, self._drained, self._last_error):
                 d.pop(n, None)
             for g in (metrics.BACKEND_HEALTHY, metrics.BACKEND_DRAINED):
                 try:
@@ -155,8 +174,11 @@ class HealthMonitor:
                 r = await self._client.get(f"{b.base_url.rstrip('/')}/models", headers=_auth_headers(b),
                                            timeout=self._cfg.timeout_seconds)
                 ok = probe_ok(r.status_code)
-            except (httpx.HTTPError, OSError):
+                if not ok:
+                    self.note_error(b.name, status_error(r.status_code, "GET /models"), r.status_code)
+            except (httpx.HTTPError, OSError) as e:
                 ok = False
+                self.note_error(b.name, f"GET /models failed: {type(e).__name__} {e}".strip())
             self._failures[b.name] = 0 if ok else self._failures.get(b.name, 0) + 1
             self._update(b.name)
 
@@ -176,8 +198,11 @@ class HealthMonitor:
                 r = await asyncio.wait_for(self._client.post(
                     f"{b.base_url.rstrip('/')}/chat/completions", json=body, headers=headers, timeout=t), t)
                 ok = probe_ok(r.status_code)
-            except (httpx.HTTPError, OSError, asyncio.TimeoutError):
+                if not ok:
+                    self.note_error(b.name, status_error(r.status_code, "1-token probe"), r.status_code)
+            except (httpx.HTTPError, OSError, asyncio.TimeoutError) as e:
                 ok = False
+                self.note_error(b.name, f"1-token probe failed: {type(e).__name__} {e}".strip())
             self._gen_failures[b.name] = 0 if ok else self._gen_failures.get(b.name, 0) + 1
             self._update(b.name)
 
