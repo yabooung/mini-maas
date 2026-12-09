@@ -13,6 +13,10 @@ class ListenCfg(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8000
     trust_proxy: bool = False  # honor X-Forwarded-For for IP allowlists
+    # On SIGTERM, stop accepting and give requests in flight this long to finish. Run the container
+    # with a longer stop timeout (docker --stop-timeout), or docker kills it at 10 s regardless.
+    # Long writer calls (up to 1800 s) are better protected by `mmaas wait-idle` before a restart.
+    shutdown_grace_seconds: float = 60.0
 
 
 class StorageCfg(BaseModel):

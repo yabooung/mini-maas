@@ -76,6 +76,12 @@ def main(argv: list[str] | None = None) -> int:
     us.add_argument("--by", choices=["key", "model", "backend", "day"], default="key")
     us.add_argument("--json", action="store_true")
 
+    rl = sub.add_parser("reload", help="check the config file, then make the running gateway re-read it")
+    rl.add_argument("--pid", type=int, default=1, help="gateway process (default 1 = the container's main process)")
+    wi = sub.add_parser("wait-idle", help="wait until no request is in flight on any backend (run before a restart)")
+    wi.add_argument("--timeout", type=float, default=1800, metavar="SECONDS")
+    wi.add_argument("--url", help="running gateway (default http://127.0.0.1:<listen.port>)")
+
     sv = sub.add_parser("serve")
     sv.add_argument("--host")
     sv.add_argument("--port", type=int)
@@ -100,8 +106,34 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "serve":
         import uvicorn
         from .app import create_app
-        uvicorn.run(create_app(cfg), host=a.host or cfg.listen.host, port=a.port or cfg.listen.port)
+        uvicorn.run(create_app(cfg, config_path=a.config), host=a.host or cfg.listen.host,
+                    port=a.port or cfg.listen.port, timeout_graceful_shutdown=cfg.listen.shutdown_grace_seconds)
         return 0
+
+    if a.cmd == "reload":  # load_config above already rejected an invalid file
+        import os
+        import signal
+        os.kill(a.pid, signal.SIGHUP)
+        print(f"config OK ({', '.join(b.name for b in cfg.routing.backends)}); asked pid {a.pid} to reload — "
+              "the gateway log shows the result, `mmaas backends list` the new state")
+        return 0
+
+    if a.cmd == "wait-idle":
+        url = a.url or f"http://127.0.0.1:{cfg.listen.port}"
+        deadline = time.time() + a.timeout
+        while True:
+            snap = _gateway_state(url)
+            if snap is None:
+                print(f"gateway at {url} unreachable", file=sys.stderr)
+                return 2
+            busy = {n: s["inflight"] for n, s in (snap.get("backends") or {}).items() if s.get("inflight")}
+            if not busy:
+                print("idle: 0 requests in flight")
+                return 0
+            if time.time() > deadline:
+                print(f"still busy after {a.timeout:g} s: {busy}", file=sys.stderr)
+                return 1
+            time.sleep(2)
 
     st = Storage(cfg.storage.sqlite_path)
     try:

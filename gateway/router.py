@@ -59,6 +59,10 @@ class Router:
         self._cfg = cfg
         self._health = health
 
+    def update(self, cfg: RoutingCfg) -> None:
+        """Config reload: route with the new backend list from the next request on."""
+        self._cfg = cfg
+
     def candidates(self, requested_model: str, input_tokens: int,
                    allowed: tuple[str, ...] | None = None) -> list[Candidate]:
         """`allowed` pins a caller to specific backends (e.g. experiments that must not silently fall back

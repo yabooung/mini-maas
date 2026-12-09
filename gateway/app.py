@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
+import signal
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -16,12 +19,17 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import metrics
 from .auth import require_key
-from .config import GatewayConfig
+from .config import GatewayConfig, load_config
 from .health import UPSTREAM_AUTH_FAILED, HealthMonitor
 from .ratelimit import TokenBucketLimiter
 from .reqlog import RequestLogger
 from .router import Candidate, RouteError, Router, estimate_request_tokens, estimate_tokens
 from .storage import KeyRecord, Storage, UsageRow
+
+log = logging.getLogger("uvicorn.error")  # same stream and format as the server's own messages
+
+# Sections a reload applies live; the rest (listen, auth, storage, logging, health) need a restart.
+_LIVE_SECTIONS = ("routing", "tools", "ratelimit")
 
 _HOP_HEADERS = {"host", "authorization", "content-length", "connection", "transfer-encoding",
                 "keep-alive", "accept-encoding"}
@@ -95,7 +103,8 @@ def load_static_keys(cfg: GatewayConfig, storage: Storage) -> int:
 
 
 def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
-               storage: Storage | None = None, run_health_loop: bool = True) -> FastAPI:
+               storage: Storage | None = None, run_health_loop: bool = True,
+               config_path: str | None = None) -> FastAPI:
     client = client or httpx.AsyncClient(timeout=None)
     storage = storage or Storage(cfg.storage.sqlite_path)
     load_static_keys(cfg, storage)
@@ -108,11 +117,52 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         router=Router(cfg.routing, health), log=RequestLogger(cfg.logging.meta_log, cfg.logging.body_log),
     )
 
+    def reload_config() -> dict:
+        """Re-read the config file and apply backends, tools and rate limits without a restart (requests
+        in flight are not touched). An invalid file raises and changes nothing."""
+        if not config_path:
+            raise RuntimeError("started without a config path; nothing to reload")
+        new = load_config(config_path)
+        needs_restart = [k for k in type(cfg).model_fields if k not in _LIVE_SECTIONS
+                         and getattr(new, k) != getattr(cfg, k)]
+        before = {b.name for b in cfg.routing.backends}
+        for k in _LIVE_SECTIONS:
+            setattr(cfg, k, getattr(new, k))
+        state.router.update(cfg.routing)
+        health.update_backends(cfg.routing.backends)
+        health.refresh_drained()
+        after = [b.name for b in cfg.routing.backends]
+        return {"backends": after, "added": [n for n in after if n not in before],
+                "removed": sorted(before - set(after)), "tools": [t.name for t in cfg.tools],
+                "needs_restart": needs_restart}
+
+    async def reload_and_probe() -> None:
+        try:
+            info = reload_config()
+        except Exception as e:  # keep serving with the running config
+            log.error("config reload FAILED, running config unchanged: %s", e)
+            return
+        await health.probe_once()
+        log.warning("config reloaded from %s: %s", config_path, json.dumps(info, ensure_ascii=False))
+
+    reload_tasks: set[asyncio.Task] = set()
+
+    def on_sighup() -> None:
+        t = asyncio.ensure_future(reload_and_probe())
+        reload_tasks.add(t)
+        t.add_done_callback(reload_tasks.discard)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if run_health_loop:
             await health.probe_once()
             health.start()
+        hup = getattr(signal, "SIGHUP", None)  # `mmaas reload` / `docker kill -s HUP` (not on Windows)
+        if hup is not None and config_path:
+            try:
+                asyncio.get_running_loop().add_signal_handler(hup, on_sighup)
+            except (NotImplementedError, RuntimeError):
+                pass
         try:
             yield
         finally:
@@ -123,6 +173,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
 
     app = FastAPI(title="mini-maas gateway", lifespan=lifespan)
     app.state.gw = state
+    app.state.reload_config = reload_config
 
     # ---- plumbing ---------------------------------------------------------
 

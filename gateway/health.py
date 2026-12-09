@@ -116,7 +116,31 @@ class HealthMonitor:
         self._inflight[name] = max(0, self._inflight.get(name, 0) - 1)
         metrics.INFLIGHT.labels(backend=name).dec()
 
+    def update_backends(self, backends: list[BackendCfg]) -> None:
+        """Config reload: adopt a new backend list. Kept backends keep their state (and get the new
+        settings); added ones start unhealthy until probed (the reload probes at once); removed ones
+        leave the health metrics. Requests already running on a removed backend finish normally."""
+        new = {b.name: b for b in backends}
+        for n in [n for n in self._backends if n not in new]:
+            for d in (self._failures, self._gen_failures, self._healthy, self._last_probe,
+                      self._last_gen_probe, self._drained):
+                d.pop(n, None)
+            for g in (metrics.BACKEND_HEALTHY, metrics.BACKEND_DRAINED):
+                try:
+                    g.remove(n)
+                except KeyError:
+                    pass
+        for n in new:
+            if n not in self._backends:
+                self._failures[n] = self._gen_failures[n] = 0
+                self._inflight.setdefault(n, 0)
+                self._healthy[n] = False
+                metrics.BACKEND_HEALTHY.labels(backend=n).set(0)
+        self._backends = new
+
     def _update(self, name: str) -> None:
+        if name not in self._backends:  # removed by a reload while a request on it was running
+            return
         n = self._cfg.unhealthy_after
         ok = self._failures.get(name, 0) < n and self._gen_failures.get(name, 0) < n
         self._healthy[name] = ok

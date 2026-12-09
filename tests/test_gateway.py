@@ -445,6 +445,73 @@ def test_cli_backends_drain_list_undrain(tmp_path, capsys):
     st.close()
 
 
+# ---- config reload -------------------------------------------------------------
+
+async def test_reload_swaps_backends_without_restart(tmp_path, upstream_state):
+    import copy
+
+    import httpx as _httpx
+    import yaml
+
+    from gateway.app import create_app
+    from gateway.config import load_config
+    from gateway.storage import Storage
+    from tests.conftest import CONFIG, make_upstream
+    raw = copy.deepcopy(CONFIG)
+    small, medium = raw["routing"]["backends"]
+    raw["routing"]["backends"] = [small]
+    p = tmp_path / "gateway.yaml"
+    p.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    up = _httpx.AsyncClient(transport=_httpx.ASGITransport(app=make_upstream(upstream_state)))
+    st = Storage(":memory:")
+    app = create_app(load_config(p), client=up, storage=st, run_health_loop=False, config_path=str(p))
+    gws = app.state.gw
+    plain, _ = st.create_key("svc")
+    async with _httpx.AsyncClient(transport=_httpx.ASGITransport(app=app), base_url="http://gw") as c:
+        r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+        assert r.headers["X-MMaaS-Backend"] == "llama-small"
+        # swap: small out, medium in, rate limit changed
+        raw["routing"]["backends"] = [medium]
+        raw["ratelimit"]["default_per_minute"] = 7
+        p.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        info = app.state.reload_config()
+        assert info["added"] == ["llama-medium"] and info["removed"] == ["llama-small"]
+        assert info["needs_restart"] == []
+        assert gws.health.is_healthy("llama-medium") is False     # unknown until probed
+        await gws.health.probe_once()
+        r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+        assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium"
+        assert {m["id"] for m in (await c.get("/v1/models")).json()["data"]} == {"qwen2.5-1.5b", "fast", "default"}
+        assert gws.cfg.ratelimit.default_per_minute == 7
+        assert 'mmaas_backend_healthy{backend="llama-small"}' not in (await c.get("/metrics")).text
+        # an invalid file changes nothing
+        p.write_text("routing: {backends: [{name: broken}]}", encoding="utf-8")
+        with pytest.raises(Exception):
+            app.state.reload_config()
+        r = await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+        assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium"
+        # sections that cannot change live are reported, not silently ignored
+        raw["listen"] = {"port": 9999}
+        p.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        assert app.state.reload_config()["needs_restart"] == ["listen"]
+    await up.aclose()
+    st.close()
+
+
+def test_cli_wait_idle_and_reload_validation(tmp_path):
+    import yaml
+
+    from gateway.cli import main
+    from tests.conftest import CONFIG
+    good = tmp_path / "gateway.yaml"
+    good.write_text(yaml.safe_dump(CONFIG), encoding="utf-8")
+    assert main(["--config", str(good), "wait-idle", "--url", "http://127.0.0.1:9", "--timeout", "1"]) == 2
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("routing: {backends: [{name: broken}]}", encoding="utf-8")
+    with pytest.raises(Exception):
+        main(["--config", str(bad), "reload", "--pid", "999999"])  # rejected before any signal is sent
+
+
 async def test_all_backends_down_502_and_readyz_503(gw, key, upstream_state):
     c, state = gw
     plain, _ = key
