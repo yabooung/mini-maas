@@ -349,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
                 plain, rec = st.create_key(a.name, ips, a.rate, bes, a.tier, admin=a.admin)
                 print(f"id={rec.id} name={rec.name} key={plain}")
                 print("store this key now; it is not recoverable later", file=sys.stderr)
+                st.audit(_actor(), "keys.create", rec.name, {"tier": a.tier, "backends": bes, "rate_per_minute": a.rate,
+                                                             "ip_allow": ips, "admin": a.admin})
             elif a.kcmd == "list":
                 for r in st.list_keys():
                     flag = "REVOKED" if r.revoked else "active"
@@ -367,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not st.set_limits(a.id, **lim):
                     print("no key with that id", file=sys.stderr)
                     return 1
+                st.audit(_actor(), "keys.update", st.get_key(a.id).name, lim)
                 print(_limits_line(st.get_key(a.id), cfg.ratelimit.default_per_minute,
                                    cfg.ratelimit.quota_utc_offset_hours))
             elif a.kcmd == "show":
@@ -380,13 +383,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"used: day={u['day']} month={u['month']} tokens (ledger; per-minute and in-flight counts live"
                       " only in the gateway process)")
             elif a.kcmd == "set-tier":
-                print(f"key {a.id}: tier={a.tier}" if st.set_tier(a.id, a.tier) else "no key with that id")
+                ok = st.set_tier(a.id, a.tier)
+                if ok:
+                    st.audit(_actor(), "keys.update", st.get_key(a.id).name, {"tier": a.tier})
+                print(f"key {a.id}: tier={a.tier}" if ok else "no key with that id")
             elif a.kcmd == "set-backends":
                 bes = [s.strip() for s in a.backends.split(",") if s.strip()] or None
                 ok = st.set_backends(a.id, bes)
+                if ok:
+                    st.audit(_actor(), "keys.update", st.get_key(a.id).name, {"backends": bes})
                 print(f"key {a.id}: backends={','.join(bes) if bes else 'any'}" if ok else "no key with that id")
             elif a.kcmd == "revoke":
-                print("revoked" if st.revoke_key(a.id) else "no active key with that id")
+                ok = st.revoke_key(a.id)
+                if ok:
+                    st.audit(_actor(), "keys.revoke", st.get_key(a.id).name, None)
+                print("revoked" if ok else "no active key with that id")
         elif a.cmd == "backends":
             from .backend_admin import effective_backends
             current = effective_backends(cfg.routing, st)

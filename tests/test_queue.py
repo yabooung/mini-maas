@@ -229,6 +229,18 @@ def test_key_tier_storage_and_cli(tmp_path, capsys):
     with pytest.raises(ValueError):
         st.set_tier(lab.id, "vip")
     st.close()
+    # every key change made from the CLI is audited, like the admin page's
+    i = str(lab.id)
+    for argv in (["set-tier", "--id", i, "--tier", "service"], ["set-limits", "--id", i, "--tpm", "500"],
+                 ["set-backends", "--id", i, "--backends", "x"], ["revoke", "--id", i]):
+        assert main(["--config", str(p), "keys", *argv]) == 0
+    st = Storage(tmp_path / "gw.db")
+    rows = st.audit_rows()
+    st.close()
+    acts = [(r["action"], r["target"]) for r in rows]
+    assert acts[:4] == [("keys.revoke", "lab"), ("keys.update", "lab"), ("keys.update", "lab"), ("keys.update", "lab")]
+    assert ("keys.create", "web") in acts and ("keys.create", "lab") in acts
+    assert all(r["actor"].startswith("cli:") for r in rows)
 
 
 async def test_client_gone_before_first_byte_frees_slot_and_is_recorded(upstream_state):
