@@ -52,6 +52,22 @@ CREATE TABLE IF NOT EXISTS usage (
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 CREATE INDEX IF NOT EXISTS usage_key ON usage(key_id, ts);
+CREATE TABLE IF NOT EXISTS backends (
+    name        TEXT PRIMARY KEY,
+    spec        TEXT NOT NULL,   -- BackendCfg fields as JSON, never the key itself
+    api_key     TEXT,            -- only for a key given directly (not via api_key_env); never printed
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS audit (
+    id      INTEGER PRIMARY KEY,
+    ts      REAL NOT NULL,
+    actor   TEXT NOT NULL,
+    action  TEXT NOT NULL,
+    target  TEXT,
+    detail  TEXT
+);
 CREATE TABLE IF NOT EXISTS backend_drain (
     name        TEXT PRIMARY KEY,
     reason      TEXT,
@@ -234,6 +250,68 @@ class Storage:
                 "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage WHERE key_id=? AND ts>=?",
                 (key_id, since_ts)).fetchone()
         return int(row[0])
+
+    # ---- backends kept in the DB (routing.backends_store: db) ----------------------------
+
+    def backends_seeded(self) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM meta WHERE k='backends_seeded'").fetchone() is not None
+
+    def seed_backends(self, specs: list[tuple[dict, str | None]], actor: str) -> None:
+        """First start with backends_store=db: copy the YAML backends in once. Later YAML edits are ignored."""
+        now = time.time()
+        with self._lock:
+            for spec, key in specs:
+                self._conn.execute("INSERT OR IGNORE INTO backends(name,spec,api_key,created_at,updated_at)"
+                                   " VALUES (?,?,?,?,?)", (spec["name"], json.dumps(spec), key, now, now))
+            self._conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES ('backends_seeded', ?)", (str(now),))
+            self._audit(actor, "backends.seed", None, {"from": "yaml", "names": [s["name"] for s, _ in specs]})
+            self._conn.commit()
+
+    def backend_specs(self) -> list[tuple[dict, str | None]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT spec, api_key FROM backends ORDER BY name").fetchall()
+        return [(json.loads(r["spec"]), r["api_key"]) for r in rows]
+
+    def put_backend(self, spec: dict, api_key: str | None, actor: str, action: str,
+                    keep_key: bool = False) -> None:
+        """Insert or replace one backend. keep_key=True keeps a key stored earlier (edits that don't touch it)."""
+        now = time.time()
+        with self._lock:
+            old = self._conn.execute("SELECT api_key, created_at FROM backends WHERE name=?",
+                                     (spec["name"],)).fetchone()
+            if keep_key and old is not None and api_key is None:
+                api_key = old["api_key"]
+            self._conn.execute("INSERT OR REPLACE INTO backends(name,spec,api_key,created_at,updated_at)"
+                               " VALUES (?,?,?,?,?)", (spec["name"], json.dumps(spec), api_key,
+                                                       old["created_at"] if old else now, now))
+            self._audit(actor, action, spec["name"], {k: v for k, v in spec.items() if k != "name"})
+            self._conn.commit()
+
+    def delete_backend(self, name: str, actor: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM backends WHERE name=?", (name,))
+            self._conn.execute("DELETE FROM backend_drain WHERE name=?", (name,))
+            if cur.rowcount:
+                self._audit(actor, "backends.remove", name, None)
+            self._conn.commit()
+        return cur.rowcount == 1
+
+    def audit(self, actor: str, action: str, target: str | None, detail: dict | None) -> None:
+        with self._lock:
+            self._audit(actor, action, target, detail)
+            self._conn.commit()
+
+    def _audit(self, actor: str, action: str, target: str | None, detail: dict | None) -> None:
+        self._conn.execute("INSERT INTO audit(ts,actor,action,target,detail) VALUES (?,?,?,?,?)",
+                           (time.time(), actor, action, target,
+                            json.dumps(detail, ensure_ascii=False) if detail is not None else None))
+
+    def audit_rows(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT ts, actor, action, target, detail FROM audit ORDER BY id DESC LIMIT ?",
+                                      (limit,)).fetchall()
+        return [dict(r) for r in rows]
 
     def set_tier(self, key_id: int, tier: str) -> bool:
         """Queue priority of a key: service (first) < test < dev (last)."""

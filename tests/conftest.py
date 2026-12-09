@@ -28,6 +28,7 @@ class UpstreamState:
     auth_seen: list[tuple[str, str | None]] = field(default_factory=list)  # (host, Authorization header)
     gates: dict[str, asyncio.Event] = field(default_factory=dict)  # host -> completions wait for this
     active: dict[str, int] = field(default_factory=dict)           # completions running per host now
+    model_cards: dict[str, list] = field(default_factory=dict)     # host -> GET /models data (default [])
 
 
 def make_upstream(state: UpstreamState) -> FastAPI:
@@ -47,7 +48,7 @@ def make_upstream(state: UpstreamState) -> FastAPI:
             return JSONResponse({"error": "down"}, status_code=503)
         if denied(request):
             return JSONResponse({"error": "Unauthorized"}, status_code=401)
-        return {"object": "list", "data": []}
+        return {"object": "list", "data": state.model_cards.get(host, [])}
 
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")

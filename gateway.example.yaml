@@ -44,6 +44,8 @@ routing:
       #                           # ordered by key tier (service < test < dev), or overflow to the next backend
       # accept_overflow: false    # a slow last resort: only used while every better backend is down or drained
   # queue_timeout_seconds: 600   # waiting longer than this for a free backend -> 503 queue_timeout
+  # backends_store: db           # keep the backend list in the gateway DB (seeded once from `backends` above)
+  #                              # and change it with `mmaas backends add/set/remove`; default yaml = this file
   # vLLM backends with --enable-prefix-caching: add `cache_salt: true` and the gateway sets the
   # request's `cache_salt` from the caller's key (mixed with any `cache_salt` the caller sends, e.g. a
   # per-user value), so prefix-cache hits — and their timing side channel — never cross keys.

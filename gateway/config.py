@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Literal
 from pathlib import Path
 
 import yaml
@@ -99,6 +100,9 @@ class RoutingCfg(BaseModel):
     backends: list[BackendCfg] = Field(default_factory=list)
     max_input_tokens_hard: int = 16384
     queue_timeout_seconds: float = 600.0   # waiting longer than this for a free backend -> 503 queue_timeout
+    # yaml: `backends` below is the list. db: the list lives in the gateway DB and is changed with
+    # `mmaas backends add/set/remove` (or the admin API); `backends` here only seeds it on first start.
+    backends_store: Literal["yaml", "db"] = "yaml"
     affinity_ttl_seconds: float = 600.0    # keep a (key, cache salt) on the backend holding its prefix cache
 
 

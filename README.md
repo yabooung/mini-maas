@@ -38,6 +38,7 @@ Status (2026-12): in production; unit tests and `kustomize build` pass in CI. Th
 | Fallback | connect error, `5xx`, or the backend refusing the gateway's own key (`401`/`403`) before the first byte → next candidate; backend marked unhealthy after N failures and probed back to health; the last failure reason is shown per backend |
 | Backend keys | `api_key`, or `api_key_env` to read it from the gateway's environment so it never sits in the YAML; health probes send it too (a wrong key reads as *down*, not as healthy) |
 | Maintenance | `mmaas backends drain NAME [--wait S]` stops routing new requests to a backend (requests in flight finish; health is still probed; the unhealthy alert is suppressed), `undrain` puts it back — e.g. while its GPU runs a training job |
+| Backend list | `routing.backends_store: db` keeps the list in the gateway DB (seeded once from the YAML): `mmaas backends add NAME --base-url URL [--key-env VAR \| --key-stdin]` checks the live server first — key accepted, models listed, a 1-token generation succeeds — and fills `models` and `max_input_tokens` (85 % of vLLM's `max_model_len`) from it; `backends set` changes fields; `backends remove` refuses when a model name would be left with no backend, else drains, waits for 0 in flight and deletes; every change is in `mmaas audit`; `backends export` prints the list as YAML without keys. With the default `yaml` store the YAML stays the list |
 | Live config | `mmaas reload` (SIGHUP) re-reads backends, tools and rate limits without a restart; an invalid file is rejected and the running config kept; `mmaas wait-idle` waits for zero requests in flight before a restart |
 | Streaming | SSE passthrough with TTFT measured at the gateway; usage captured from the final chunk |
 | Logging | meta log (who/what/when/how long, no prompt text) always; body log opt-in and separate |
@@ -73,7 +74,7 @@ curl -s localhost:18000/v1/chat/completions -H "Authorization: Bearer $(head -1 
 Tests (no models needed — a fake upstream is driven in-process):
 
 ```bash
-pip install -e .[dev] && pytest -q      # 52 tests: auth, IP, rate limit, key limits (concurrency, tokens/min, day/month quota, expiry), routing, fallback, recovery, key pinning, static keys, cache salt, generation probe, backend keys, drain, live reload, queue (caps, overflow, tiers, timeout, slot release), metering, streaming, tools, metrics
+pip install -e .[dev] && pytest -q      # 59 tests: auth, IP, rate limit, backend list (add/set/remove, seed, audit), key limits (concurrency, tokens/min, day/month quota, expiry), routing, fallback, recovery, key pinning, static keys, cache salt, generation probe, backend keys, drain, live reload, queue (caps, overflow, tiers, timeout, slot release), metering, streaming, tools, metrics
 ```
 
 ## Measurements
@@ -125,6 +126,7 @@ push / PR ─▶ ci.yml (ubuntu-latest)                     deploy: deploy/vm/de
 * **Fallback only before the first byte.** Once a streamed response has started, the client has state; the gateway finishes or fails that stream rather than silently switching models mid-answer.
 * **An upstream `401` is the gateway's fault.** The caller's key is checked at the gateway and never forwarded, so a backend that answers `401`/`403` is rejecting the gateway's own key: that backend is broken, the request falls back, and the caller gets `502`/`503` — never a `401` it cannot fix.
 * **Queue at the gateway, not in the server.** A server queue is first come first served and cannot see key tiers or the other servers; the gateway can. Caps are per gateway process (one replica).
+* **A backend is checked before it is added.** A server that lists models but cannot generate (seen with MLX on 2026-10-18), or rejects the key, is refused at `add` instead of being found by the first user request. Removal never cuts a request: in-flight requests hold their lease and finish even after the backend is gone from the list.
 * **Token limits count finished requests.** Admission checks the tokens already used in the window, so one large request can overshoot once and the next one waits; the concurrency limit bounds how many can be in flight meanwhile. Checking an estimate up front would refuse requests the backend could have served.
 * **A slot is a lease.** It is released exactly once on every exit path. Starlette never starts a streaming body when sending the headers fails, so cleanup in the body generator alone leaked the slot of a client that left before the first byte — with a cap of 1 that blocks the backend until restart (caught by a test that fails without the lease).
 * **Drained is not unhealthy.** Maintenance is a decision, failure is a fact; keeping them apart lets probes stay truthful while alerts stay quiet for planned work.
@@ -136,7 +138,7 @@ push / PR ─▶ ci.yml (ubuntu-latest)                     deploy: deploy/vm/de
 
 ```
 gateway/     app.py (proxy) · auth.py · router.py · health.py · ratelimit.py · storage.py · metrics.py · reqlog.py · cli.py
-tests/       in-process fake upstream (virtual hosts, held responses) + 52 tests
+tests/       in-process fake upstream (virtual hosts, held responses) + 59 tests
 deploy/      compose/ · k8s/ (kustomize, kind, grafana dashboard + provisioning) · prometheus-alerts.yml
 bench/       loadgen.py · analyze_loadgen.py · rolling_update.sh · llama_bench.py · run_llama_matrix.sh · qa_small.jsonl · report.py
 ```

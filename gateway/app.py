@@ -20,6 +20,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import metrics
 from .auth import require_key
+from .backend_admin import effective_backends
 from .config import GatewayConfig, load_config
 from .health import UPSTREAM_AUTH_FAILED, HealthMonitor, status_error
 from .limits import KeyLimits, LimitExceeded
@@ -158,6 +159,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     client = client or httpx.AsyncClient(timeout=None)
     storage = storage or Storage(cfg.storage.sqlite_path)
     load_static_keys(cfg, storage)
+    cfg.routing.backends = effective_backends(cfg.routing, storage, log)
     health = HealthMonitor(cfg.routing.backends, cfg.health, client, drain_source=storage.drained_backends)
     for b in cfg.routing.backends:
         metrics.BACKEND_HEALTHY.labels(backend=b.name).set(1)
@@ -176,6 +178,8 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         if not config_path:
             raise RuntimeError("started without a config path; nothing to reload")
         new = load_config(config_path)
+        yaml_names = [b.name for b in new.routing.backends]
+        new.routing.backends = effective_backends(new.routing, storage, log)
         needs_restart = [k for k in type(cfg).model_fields if k not in _LIVE_SECTIONS
                          and getattr(new, k) != getattr(cfg, k)]
         before = {b.name for b in cfg.routing.backends}
@@ -188,7 +192,9 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         after = [b.name for b in cfg.routing.backends]
         return {"backends": after, "added": [n for n in after if n not in before],
                 "removed": sorted(before - set(after)), "tools": [t.name for t in cfg.tools],
-                "needs_restart": needs_restart}
+                "needs_restart": needs_restart, "backends_store": cfg.routing.backends_store,
+                **({"yaml_backends_ignored": yaml_names} if cfg.routing.backends_store == "db"
+                   and sorted(yaml_names) != sorted(after) else {})}
 
     async def reload_and_probe() -> None:
         try:

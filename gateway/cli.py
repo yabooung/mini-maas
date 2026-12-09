@@ -20,6 +20,44 @@ def _since(spec: str) -> float:
     return time.time() - n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
 
 
+def _fmt_ts(ts: float, cfg) -> str:
+    """Times in the gateway's quota time zone (KST by default), not the container's (UTC)."""
+    from datetime import datetime, timedelta, timezone
+    return datetime.fromtimestamp(ts, timezone(timedelta(hours=cfg.ratelimit.quota_utc_offset_hours))).strftime(
+        "%Y-%m-%d %H:%M:%S")
+
+
+def _client_factory():
+    import httpx
+    return httpx.AsyncClient()  # tests replace this with an in-process transport
+
+
+def _actor() -> str:
+    import getpass
+    import os
+    return "cli:" + (os.environ.get("SUDO_USER") or getpass.getuser())
+
+
+def _signal_reload(pid: int) -> str:
+    import os
+    import signal
+    try:
+        os.kill(pid, signal.SIGHUP)
+        return f"asked pid {pid} to reload"
+    except (OSError, AttributeError) as e:
+        return f"could not signal pid {pid} ({e}); run `mmaas reload` or restart the gateway"
+
+
+def _aliases(items: list[str]) -> dict[str, str]:
+    out = {}
+    for it in items:
+        if "=" not in it:
+            raise SystemExit(f"--alias needs NAME=MODEL (got {it!r})")
+        k, v = it.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
 def _parse_expiry(spec: str, utc_offset_hours: float) -> float | None:
     """'never' -> None (no expiry); 'YYYY-MM-DD' -> the end of that day in the quota time zone."""
     from datetime import datetime, timedelta, timezone
@@ -54,6 +92,104 @@ def _gateway_state(url: str) -> dict | None:
             return None
     except (OSError, ValueError):
         return None
+
+
+def _backend_change(a, cfg, st, current) -> int:
+    """backends add / set / remove against the DB, then signal the running gateway."""
+    import asyncio
+
+    from .backend_admin import AdminError, orphaned_names, prepare, spec_of
+    by_name = {b.name: b for b in current}
+    actor = _actor()
+    url = getattr(a, "url", None) or f"http://127.0.0.1:{cfg.listen.port}"
+
+    if a.bcmd == "remove":
+        if a.name not in by_name:
+            raise SystemExit(f"unknown backend '{a.name}' (have: {', '.join(by_name) or 'none'})")
+        orphans = orphaned_names(current, a.name)
+        if orphans and not a.force:
+            print(f"refused: only {a.name} serves {', '.join(orphans)} — those requests would fail. "
+                  "Add another backend for them first, or use --force.", file=sys.stderr)
+            return 1
+        st.drain_backend(a.name, "being removed")
+        print(f"{a.name}: drained; waiting for 0 requests in flight (up to {a.wait:g} s)")
+        deadline = time.time() + a.wait
+        while True:
+            snap = _gateway_state(url)
+            s = ((snap or {}).get("backends") or {}).get(a.name)
+            if snap is None or s is None or (s.get("drained") and s.get("inflight", 0) == 0):
+                break  # gateway not running (nothing in flight) or idle
+            if time.time() > deadline:
+                print(f"{a.name}: still {s.get('inflight')} in flight after {a.wait:g} s; left drained, not removed",
+                      file=sys.stderr)
+                return 1
+            time.sleep(1)
+        st.delete_backend(a.name, actor)
+        print(f"{a.name}: removed" + ("" if a.no_reload else f"; {_signal_reload(1)}"))
+        left = sorted(by_name)
+        left.remove(a.name)
+        stranded = [k for k in st.list_keys() if not k.revoked and k.backends
+                    and not any(n in left for n in k.backends)]
+        for k in stranded:
+            print(f"warning: key {k.id} ({k.name}) may only use {', '.join(k.backends)} — it now has no backend; "
+                  f"`mmaas keys set-backends --id {k.id} --backends ...`", file=sys.stderr)
+        return 0
+
+    if a.bcmd == "add" and a.name in by_name:
+        raise SystemExit(f"backend '{a.name}' exists; use `mmaas backends set {a.name} ...`")
+    if a.bcmd == "set" and a.name not in by_name:
+        raise SystemExit(f"unknown backend '{a.name}' (have: {', '.join(by_name) or 'none'})")
+    old = by_name.get(a.name)
+    fields = spec_of(old)[0] if old else {"name": a.name}
+    key = None
+    if a.key_stdin:
+        key = sys.stdin.readline().strip()
+        if not key:
+            raise SystemExit("--key-stdin: no key on stdin")
+        fields["api_key_env"] = None
+    elif a.key_env:
+        fields["api_key_env"] = a.key_env
+    elif old is not None and not old.api_key_env:
+        key = old.api_key  # unchanged stored key
+    for opt, field in (("base_url", "base_url"), ("priority", "priority"), ("max_input_tokens", "max_input_tokens"),
+                       ("timeout", "timeout_seconds"), ("overflow", "accept_overflow"), ("cache_salt", "cache_salt"),
+                       ("probe_generate", "probe_generate")):
+        v = getattr(a, opt)
+        if v is not None:
+            fields[field] = v
+    if a.max_concurrency is not None:
+        fields["max_concurrency"] = a.max_concurrency or None
+    if a.models is not None:
+        fields["models"] = [m.strip() for m in a.models.split(",") if m.strip()]
+    if a.alias is not None:
+        fields["aliases"] = _aliases(a.alias)
+    if a.bcmd == "add":
+        fields.setdefault("models", [])
+
+    async def check():
+        async with _client_factory() as client:
+            return await prepare(client, fields, key)
+    try:
+        b, report = asyncio.run(check())
+    except (AdminError, ValueError) as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
+    spec, stored_key = spec_of(b)
+    print(f"{b.name}: server OK — lists {', '.join(report['models_listed'])}; 1-token test "
+          f"{report['test_generation_ms']} ms")
+    print(f"  routes {', '.join(b.served_names)} at priority {b.priority}, max_input_tokens {b.max_input_tokens}, "
+          f"max_concurrency {b.max_concurrency or 'none'}, overflow {'yes' if b.accept_overflow else 'no'}, "
+          f"key {'env ' + b.api_key_env if b.api_key_env else ('stored' if stored_key else 'none')}")
+    if a.dry_run:
+        print("dry run: nothing changed")
+        return 0
+    if a.bcmd == "add" and a.drained:
+        st.drain_backend(b.name, "added drained")
+    st.put_backend(spec, stored_key, actor, f"backends.{a.bcmd}")
+    print(f"{b.name}: {'added' if a.bcmd == 'add' else 'updated'}"
+          + (" (drained — `mmaas backends undrain` to start)" if a.bcmd == "add" and a.drained else "")
+          + ("" if a.no_reload else f"; {_signal_reload(1)}"))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -103,8 +239,41 @@ def main(argv: list[str] | None = None) -> int:
                     help="then wait until the running gateway reports it drained with 0 requests in flight")
     bu = bk.add_parser("undrain", help="put a drained backend back into routing")
     bu.add_argument("name")
-    for x in (bl, bd):
+    ba = bk.add_parser("add", help="add a backend after checking it against the live server (backends_store: db)")
+    bs = bk.add_parser("set", help="change a backend's fields (backends_store: db); re-checked against the server")
+    for x in (ba, bs):
+        x.add_argument("name")
+        x.add_argument("--base-url", required=(x is ba), help="OpenAI-style base URL, e.g. http://host:8000/v1")
+        x.add_argument("--models", help="comma-separated (default on add: every model the server lists)")
+        x.add_argument("--alias", action="append", default=None, metavar="NAME=MODEL",
+                       help="repeatable; on set, replaces all aliases")
+        kx = x.add_mutually_exclusive_group()
+        kx.add_argument("--key-env", help="environment variable with the server's key (gateway env file)")
+        kx.add_argument("--key-stdin", action="store_true",
+                        help="read the server's key from stdin; stored in the gateway DB, never printed")
+        x.add_argument("--priority", type=int, default=(100 if x is ba else None), help="lower number = preferred")
+        x.add_argument("--max-input-tokens", type=int, help="default on add: 85%% of the server's max_model_len")
+        x.add_argument("--max-concurrency", type=int, help="gateway-side cap (0 = no cap)")
+        x.add_argument("--overflow", action=argparse.BooleanOptionalAction, default=None,
+                       help="take overflow from better backends (default yes); --no-overflow = last resort only")
+        x.add_argument("--timeout", type=float, help="seconds per upstream call (default 120)")
+        x.add_argument("--cache-salt", action=argparse.BooleanOptionalAction, default=None,
+                       help="vLLM prefix-cache isolation per key")
+        x.add_argument("--probe-generate", action=argparse.BooleanOptionalAction, default=None,
+                       help="health probe also generates 1 token")
+        x.add_argument("--dry-run", action="store_true", help="check and show, change nothing")
+        x.add_argument("--no-reload", action="store_true", help="do not signal the running gateway")
+    ba.add_argument("--drained", action="store_true", help="add it drained: no traffic until `undrain`")
+    br = bk.add_parser("remove", help="drain, wait for 0 requests in flight, then delete (backends_store: db)")
+    br.add_argument("name")
+    br.add_argument("--wait", type=float, default=1800, metavar="SECONDS")
+    br.add_argument("--force", action="store_true", help="remove even if some model name is left with no backend")
+    br.add_argument("--no-reload", action="store_true")
+    bk.add_parser("export", help="print the current backend list as YAML (keys left out)")
+    for x in (bl, bd, br):
         x.add_argument("--url", help="running gateway (default http://127.0.0.1:<listen.port>)")
+    au = sub.add_parser("audit", help="recent admin changes (backends, keys) with who made them")
+    au.add_argument("--limit", type=int, default=30)
 
     us = sub.add_parser("usage")
     us.add_argument("--since", default="24h")
@@ -217,18 +386,29 @@ def main(argv: list[str] | None = None) -> int:
             elif a.kcmd == "revoke":
                 print("revoked" if st.revoke_key(a.id) else "no active key with that id")
         elif a.cmd == "backends":
-            names = [b.name for b in cfg.routing.backends]
+            from .backend_admin import effective_backends
+            current = effective_backends(cfg.routing, st)
+            names = [b.name for b in current]
+            if a.bcmd in ("add", "set", "remove"):
+                if cfg.routing.backends_store != "db":
+                    raise SystemExit("backends are listed in the YAML (routing.backends_store: yaml): edit it and "
+                                     "run `mmaas reload`, or set backends_store: db to manage them here")
+                return _backend_change(a, cfg, st, current)
+            if a.bcmd == "export":
+                from .backend_admin import export_yaml
+                print(export_yaml(current), end="")
+                return 0
             url = getattr(a, "url", None) or f"http://127.0.0.1:{cfg.listen.port}"
             if a.bcmd in ("drain", "undrain") and a.name not in names:
                 raise SystemExit(f"unknown backend '{a.name}' (config has: {', '.join(names)})")
             if a.bcmd == "list":
                 live = (_gateway_state(url) or {}).get("backends", {})
                 drained = st.drained_backends()
-                for b in sorted(cfg.routing.backends, key=lambda b: b.priority):
+                for b in sorted(current, key=lambda b: b.priority):
                     s = live.get(b.name)
                     health = ("up" if s["healthy"] else "down") if s else "?"
                     d = drained.get(b.name)
-                    since = time.strftime("%Y-%m-%d %H:%M", time.localtime(d["since"])) if d else ""
+                    since = _fmt_ts(d["since"], cfg)[:16] if d else ""
                     state = f"DRAINED since {since} ({d['reason'] or '-'})" if d else "in service"
                     print(f"{b.name:<16}priority={b.priority:<5}{health:<6}"
                           f"inflight={s.get('inflight', '?') if s else '?':<5}{state}")
@@ -254,6 +434,10 @@ def main(argv: list[str] | None = None) -> int:
             elif a.bcmd == "undrain":
                 ok = st.undrain_backend(a.name)
                 print(f"{a.name}: back in routing once healthy" if ok else f"{a.name} was not drained")
+        elif a.cmd == "audit":
+            for r in reversed(st.audit_rows(a.limit)):
+                ts = _fmt_ts(r["ts"], cfg)
+                print(f"{ts}\t{r['actor']}\t{r['action']}\t{r['target'] or '-'}\t{r['detail'] or ''}")
         elif a.cmd == "usage":
             rows = st.usage_report(_since(a.since), a.by)
             if a.json:
