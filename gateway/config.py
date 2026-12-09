@@ -64,6 +64,12 @@ class BackendCfg(BaseModel):
     # Also probe with a real 1-token completion (model = models[0]). Then only a successful generation
     # (probe or proxied request) clears failures; a GET /models success alone no longer does.
     probe_generate: bool = False
+    # Gateway-side cap on requests in flight to this backend (unset = no cap: everything is forwarded and
+    # queues inside the server, first come first served). With a cap the gateway queues by key tier.
+    max_concurrency: int | None = Field(default=None, ge=1)
+    # Take overflow when better (lower priority number) backends are full. false = a last-resort backend
+    # (e.g. a slow fallback) that only gets work while every better candidate is down or drained.
+    accept_overflow: bool = True
 
     @model_validator(mode="after")
     def _key_from_env(self) -> "BackendCfg":
@@ -91,6 +97,8 @@ class BackendCfg(BaseModel):
 class RoutingCfg(BaseModel):
     backends: list[BackendCfg] = Field(default_factory=list)
     max_input_tokens_hard: int = 16384
+    queue_timeout_seconds: float = 600.0   # waiting longer than this for a free backend -> 503 queue_timeout
+    affinity_ttl_seconds: float = 600.0    # keep a (key, cache salt) on the backend holding its prefix cache
 
 
 class ToolCfg(BaseModel):

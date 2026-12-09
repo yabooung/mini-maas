@@ -36,6 +36,11 @@ routing:
       aliases: { "default": "qwen2.5-1.5b", "fast": "qwen2.5-1.5b" }   # fast falls back here when llama-small is down
       max_input_tokens: 8192
       priority: 20
+      # Optional queue settings (unset = no cap: every request is forwarded and waits inside the server):
+      # max_concurrency: 8        # requests the gateway keeps in flight here; more wait in the gateway queue,
+      #                           # ordered by key tier (service < test < dev), or overflow to the next backend
+      # accept_overflow: false    # a slow last resort: only used while every better backend is down or drained
+  # queue_timeout_seconds: 600   # waiting longer than this for a free backend -> 503 queue_timeout
   # vLLM backends with --enable-prefix-caching: add `cache_salt: true` and the gateway sets the
   # request's `cache_salt` from the caller's key (mixed with any `cache_salt` the caller sends, e.g. a
   # per-user value), so prefix-cache hits — and their timing side channel — never cross keys.

@@ -9,6 +9,7 @@ import logging
 import signal
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -24,6 +25,7 @@ from .health import UPSTREAM_AUTH_FAILED, HealthMonitor, status_error
 from .ratelimit import TokenBucketLimiter
 from .reqlog import RequestLogger
 from .router import Candidate, RouteError, Router, estimate_request_tokens, estimate_tokens
+from .scheduler import NoBackend, QueueTimeout, Scheduler
 from .storage import KeyRecord, Storage, UsageRow
 
 log = logging.getLogger("uvicorn.error")  # same stream and format as the server's own messages
@@ -35,6 +37,46 @@ _HOP_HEADERS = {"host", "authorization", "content-length", "connection", "transf
                 "keep-alive", "accept-encoding"}
 
 
+class _Lease:
+    """One backend slot plus its upstream response, held by one request. close() frees both exactly once,
+    whichever way the request ends: answered, failed over, cancelled, or the client gone before or during
+    a stream. Without it a client that left before the first byte (Starlette never starts the body
+    generator then, so its `finally` never runs) kept the slot forever; with a cap of 1 that blocks the
+    backend until restart."""
+
+    def __init__(self, sched: Scheduler, health: HealthMonitor, name: str):
+        self._sched, self._health, self.name = sched, health, name
+        self.resp: httpx.Response | None = None
+        self.on_abandon: Callable[[], None] | None = None  # ledger row for a stream that never started
+        self._open = True
+        health.request_started(name)
+
+    async def close(self) -> None:
+        if not self._open:
+            return
+        self._open = False
+        try:
+            if self.on_abandon is not None:
+                self.on_abandon()
+            if self.resp is not None:
+                await self.resp.aclose()
+        finally:  # synchronous, so it also runs when the await above is cancelled
+            self._health.request_finished(self.name)
+            self._sched.release(self.name)
+
+
+class _LeasedStream(StreamingResponse):
+    def __init__(self, content, lease: _Lease, **kw):
+        super().__init__(content, **kw)
+        self._lease = lease
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._lease.close()
+
+
 @dataclass
 class GatewayState:
     cfg: GatewayConfig
@@ -44,6 +86,7 @@ class GatewayState:
     health: HealthMonitor
     router: Router
     log: RequestLogger
+    scheduler: Scheduler
 
 
 def _error(status: int, message: str, kind: str, rid: str, **headers: str) -> JSONResponse:
@@ -98,7 +141,7 @@ def load_static_keys(cfg: GatewayConfig, storage: Storage) -> int:
     entries = yaml.safe_load(p.read_text(encoding="utf-8")) or []
     for e in entries:
         storage.ensure_static_key(e["name"], str(e["sha256"]).lower(), e.get("rate_per_minute"),
-                                  e.get("backends"), e.get("ip_allow"))
+                                  e.get("backends"), e.get("ip_allow"), e.get("tier"))
     return len(entries)
 
 
@@ -115,7 +158,9 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     state = GatewayState(
         cfg=cfg, storage=storage, limiter=TokenBucketLimiter(), client=client, health=health,
         router=Router(cfg.routing, health), log=RequestLogger(cfg.logging.meta_log, cfg.logging.body_log),
+        scheduler=Scheduler(cfg.routing.backends, health, cfg.routing.affinity_ttl_seconds),
     )
+    health.on_tick = state.scheduler.dispatch  # a backend that recovers or is undrained serves waiters
 
     def reload_config() -> dict:
         """Re-read the config file and apply backends, tools and rate limits without a restart (requests
@@ -131,6 +176,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         state.router.update(cfg.routing)
         health.update_backends(cfg.routing.backends)
         health.refresh_drained()
+        state.scheduler.update_backends(cfg.routing.backends, cfg.routing.affinity_ttl_seconds)
         after = [b.name for b in cfg.routing.backends]
         return {"backends": after, "added": [n for n in after if n not in before],
                 "removed": sorted(before - set(after)), "tools": [t.name for t in cfg.tools],
@@ -184,9 +230,13 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     @app.get("/readyz")
     async def readyz():
         snap = health.snapshot()
+        q = state.scheduler.snapshot()
+        for n, s in q["backends"].items():
+            if n in snap:
+                snap[n].update(s)
         if any(v["healthy"] and not v["drained"] for v in snap.values()):
-            return {"ready": True, "backends": snap}
-        return JSONResponse({"ready": False, "backends": snap}, status_code=503)
+            return {"ready": True, "backends": snap, "queue": q["waiting"]}
+        return JSONResponse({"ready": False, "backends": snap, "queue": q["waiting"]}, status_code=503)
 
     @app.get("/metrics")
     async def prom():
@@ -208,7 +258,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     def finalize(*, rid: str, key: KeyRecord, path: str, model_req: str | None, cand: Candidate | None,
                  status: int, stream: bool, usage: tuple[int, int] | None, est_prompt: int,
                  completion_text: str, t0: float, ttft: float | None, fallback_from: str | None,
-                 req_body: dict | None, client_ip: str) -> None:
+                 req_body: dict | None, client_ip: str, queue_ms: float | None = None) -> None:
         latency_ms = (time.perf_counter() - t0) * 1000
         backend = cand.backend.name if cand else None
         model_act = cand.model if cand else None
@@ -225,7 +275,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             request_id=rid, key_id=key.id, path=path, model_requested=model_req, model_actual=model_act,
             backend=backend, status=status, stream=stream, prompt_tokens=p_tok, completion_tokens=c_tok,
             usage_estimated=estimated, latency_ms=latency_ms, ttft_ms=ttft * 1000 if ttft else None,
-            fallback_from=fallback_from,
+            fallback_from=fallback_from, queue_ms=round(queue_ms, 1) if queue_ms else None,
         ))
         lb, lm = backend or "none", model_act or (model_req or "none")
         metrics.REQUESTS.labels(path=path, backend=lb, model=lm, status=str(status)).inc()
@@ -241,6 +291,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             "status": status, "stream": stream, "prompt_tokens": p_tok, "completion_tokens": c_tok,
             "usage_estimated": estimated, "latency_ms": round(latency_ms, 1),
             "ttft_ms": round(ttft * 1000, 1) if ttft else None, "fallback_from": fallback_from,
+            "tier": key.tier, "queue_ms": round(queue_ms, 1) if queue_ms else None,
         })
         if state.log.body_enabled and req_body is not None:
             state.log.body({"request_id": rid, "request": req_body, "completion": completion_text})
@@ -280,100 +331,131 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         fwd_headers["x-request-id"] = rid
 
         fallback_from: str | None = None
-        for cand in cands:
+        sched = state.scheduler
+        sticky = (key.id, client_salt)            # same caller + salt -> same backend (prefix cache)
+        deadline = time.monotonic() + cfg.routing.queue_timeout_seconds
+        pool = list(cands)
+        queue_ms = 0.0
+
+        while pool:
+            try:
+                cand, waited = await sched.acquire(pool, key.tier, deadline - time.monotonic(), sticky)
+            except QueueTimeout:
+                finalize(rid=rid, key=key, path=path, model_req=model_req, cand=None, status=503, stream=stream,
+                         usage=None, est_prompt=est_prompt, completion_text="", t0=t0, ttft=None,
+                         fallback_from=fallback_from, req_body=None, client_ip=ip,
+                         queue_ms=(time.perf_counter() - t0) * 1000)
+                return _error(503, f"no free backend for '{model_req}' within "
+                                   f"{cfg.routing.queue_timeout_seconds:g} s (queue)", "queue_timeout", rid,
+                              **{"Retry-After": "30"})
+            except NoBackend:
+                break
+            queue_ms += waited * 1000
             b = cand.backend
-            upstream = dict(body, model=cand.model)
-            if b.cache_salt:
-                upstream["cache_salt"] = _cache_salt(key, client_salt)
-            headers = dict(fwd_headers)
-            if b.api_key:
-                headers["authorization"] = f"Bearer {b.api_key}"
-            url = b.base_url.rstrip("/") + path.removeprefix("/v1")
-            health.request_started(b.name)
-            resp = None
-            err: BaseException | None = None
-            # Defensive: a connection that dies before any response (e.g. a pooled keep-alive socket to
-            # a backend that restarted) gets one immediate retry on a fresh connection before we fall
-            # back. Not observed in the compose verification (the fallback seen there was a backend
-            # still loading its model, which is correct); counted in mmaas_connection_retries_total so
-            # it can be checked in production. Timeouts and 5xx are not retried here.
-            for attempt in (1, 2):
-                req = client.build_request("POST", url, json=upstream, headers=headers,
-                                           timeout=b.timeout_seconds)
-                try:
-                    resp = await client.send(req, stream=True)
-                    break
-                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as e:
-                    err = e
-                    if attempt == 1:
-                        metrics.CONN_RETRIES.labels(backend=b.name).inc()
-                        continue
-                    resp = None
-                except (httpx.HTTPError, OSError) as e:
-                    err = e
-                    resp = None
-                    break
-            if resp is None:
-                health.request_finished(b.name)
-                health.report_failure(b.name, f"{path} failed: {type(err).__name__} {err}".strip())
-                fallback_from = fallback_from or b.name
-                continue
-            if resp.status_code >= 500 or resp.status_code in UPSTREAM_AUTH_FAILED:
-                # 401/403 here is the backend refusing the gateway's key, never the caller's fault
-                # (the caller's own key is checked above and not forwarded): fall back, answer 502.
-                await resp.aclose()
-                health.request_finished(b.name)
-                health.report_failure(b.name, status_error(resp.status_code, path), resp.status_code)
-                fallback_from = fallback_from or b.name
-                continue
-            health.report_success(b.name)
-            if fallback_from:
-                metrics.FALLBACKS.labels(from_backend=fallback_from, to_backend=b.name).inc()
-            out_headers = {"X-Request-ID": rid, "X-MMaaS-Backend": b.name, "X-MMaaS-Model": cand.model}
-            ctype = resp.headers.get("content-type", "application/json")
-
-            if stream and resp.status_code == 200:
-                async def gen():
-                    ttft: float | None = None
-                    usage: tuple[int, int] | None = None
-                    text: list[str] = []
-                    buf = ""
-                    status = 200
+            lease = _Lease(sched, health, b.name)  # freed exactly once, on every path below
+            handed_off = False
+            try:
+                upstream = dict(body, model=cand.model)
+                if b.cache_salt:
+                    upstream["cache_salt"] = _cache_salt(key, client_salt)
+                headers = dict(fwd_headers)
+                if b.api_key:
+                    headers["authorization"] = f"Bearer {b.api_key}"
+                url = b.base_url.rstrip("/") + path.removeprefix("/v1")
+                resp = None
+                err: BaseException | None = None
+                # Defensive: a connection that dies before any response (e.g. a pooled keep-alive socket to
+                # a backend that restarted) gets one immediate retry on a fresh connection before we fall
+                # back. Not observed in the compose verification (the fallback seen there was a backend
+                # still loading its model, which is correct); counted in mmaas_connection_retries_total so
+                # it can be checked in production. Timeouts and 5xx are not retried here.
+                for attempt in (1, 2):
+                    req = client.build_request("POST", url, json=upstream, headers=headers,
+                                               timeout=b.timeout_seconds)
                     try:
-                        async for chunk in resp.aiter_bytes():
-                            if ttft is None:
-                                ttft = time.perf_counter() - t0
-                            yield chunk
-                            buf += chunk.decode("utf-8", "replace")
-                            while "\n" in buf:
-                                line, buf = buf.split("\n", 1)
-                                line = line.strip()
-                                if not line.startswith("data:"):
-                                    continue
-                                payload = line[5:].strip()
-                                if not payload or payload == "[DONE]":
-                                    continue
-                                try:
-                                    obj = json.loads(payload)
-                                except ValueError:
-                                    continue
-                                usage = _usage_from(obj) or usage
-                                text.append(_completion_text(obj))
-                    except BaseException:
-                        status = 499  # client went away or upstream broke mid-stream
-                        raise
-                    finally:
-                        await resp.aclose()
-                        health.request_finished(b.name)
-                        finalize(rid=rid, key=key, path=path, model_req=model_req, cand=cand,
-                                 status=status, stream=True, usage=usage, est_prompt=est_prompt,
-                                 completion_text="".join(text), t0=t0, ttft=ttft,
-                                 fallback_from=fallback_from, req_body=body, client_ip=ip)
-                return StreamingResponse(gen(), status_code=200, media_type=ctype, headers=out_headers)
+                        resp = await client.send(req, stream=True)
+                        break
+                    except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as e:
+                        err = e
+                        if attempt == 1:
+                            metrics.CONN_RETRIES.labels(backend=b.name).inc()
+                            continue
+                        resp = None
+                    except (httpx.HTTPError, OSError) as e:
+                        err = e
+                        resp = None
+                        break
+                if resp is None:
+                    health.report_failure(b.name, f"{path} failed: {type(err).__name__} {err}".strip())
+                    fallback_from = fallback_from or b.name
+                    pool = [c for c in pool if c.backend.name != b.name]
+                    continue
+                lease.resp = resp
+                if resp.status_code >= 500 or resp.status_code in UPSTREAM_AUTH_FAILED:
+                    # 401/403 here is the backend refusing the gateway's key, never the caller's fault
+                    # (the caller's own key is checked above and not forwarded): fall back, answer 502.
+                    health.report_failure(b.name, status_error(resp.status_code, path), resp.status_code)
+                    fallback_from = fallback_from or b.name
+                    pool = [c for c in pool if c.backend.name != b.name]
+                    continue
+                health.report_success(b.name)
+                sched.remember(sticky, b.name)
+                if fallback_from:
+                    metrics.FALLBACKS.labels(from_backend=fallback_from, to_backend=b.name).inc()
+                out_headers = {"X-Request-ID": rid, "X-MMaaS-Backend": b.name, "X-MMaaS-Model": cand.model}
+                ctype = resp.headers.get("content-type", "application/json")
 
-            raw = await resp.aread()
-            await resp.aclose()
-            health.request_finished(b.name)
+                if stream and resp.status_code == 200:
+                    def abandoned(cand=cand):  # client left before the first byte was sent
+                        finalize(rid=rid, key=key, path=path, model_req=model_req, cand=cand, status=499,
+                                 stream=True, usage=None, est_prompt=est_prompt, completion_text="", t0=t0,
+                                 ttft=None, fallback_from=fallback_from, req_body=body, client_ip=ip,
+                                 queue_ms=queue_ms)
+                    lease.on_abandon = abandoned
+
+                    async def gen(resp=resp, lease=lease, cand=cand):
+                        lease.on_abandon = None
+                        ttft: float | None = None
+                        usage: tuple[int, int] | None = None
+                        text: list[str] = []
+                        buf = ""
+                        status = 200
+                        try:
+                            async for chunk in resp.aiter_bytes():
+                                if ttft is None:
+                                    ttft = time.perf_counter() - t0
+                                yield chunk
+                                buf += chunk.decode("utf-8", "replace")
+                                while "\n" in buf:
+                                    line, buf = buf.split("\n", 1)
+                                    line = line.strip()
+                                    if not line.startswith("data:"):
+                                        continue
+                                    payload = line[5:].strip()
+                                    if not payload or payload == "[DONE]":
+                                        continue
+                                    try:
+                                        obj = json.loads(payload)
+                                    except ValueError:
+                                        continue
+                                    usage = _usage_from(obj) or usage
+                                    text.append(_completion_text(obj))
+                        except BaseException:
+                            status = 499  # client went away or upstream broke mid-stream
+                            raise
+                        finally:
+                            finalize(rid=rid, key=key, path=path, model_req=model_req, cand=cand,
+                                     status=status, stream=True, usage=usage, est_prompt=est_prompt,
+                                     completion_text="".join(text), t0=t0, ttft=ttft,
+                                     fallback_from=fallback_from, req_body=body, client_ip=ip, queue_ms=queue_ms)
+                            await lease.close()
+                    handed_off = True
+                    return _LeasedStream(gen(), lease, status_code=200, media_type=ctype, headers=out_headers)
+
+                raw = await resp.aread()
+            finally:
+                if not handed_off:
+                    await lease.close()
             usage, text = None, ""
             if resp.status_code == 200:
                 try:
@@ -383,13 +465,15 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
                     pass
             finalize(rid=rid, key=key, path=path, model_req=model_req, cand=cand, status=resp.status_code,
                      stream=False, usage=usage, est_prompt=est_prompt, completion_text=text, t0=t0,
-                     ttft=None, fallback_from=fallback_from, req_body=body, client_ip=ip)
+                     ttft=None, fallback_from=fallback_from, req_body=body, client_ip=ip, queue_ms=queue_ms)
             return Response(content=raw, status_code=resp.status_code, media_type=ctype, headers=out_headers)
 
-        finalize(rid=rid, key=key, path=path, model_req=model_req, cand=None, status=502, stream=stream,
+        status, msg, kind = ((502, f"all backends serving '{model_req}' failed", "upstream") if fallback_from
+                             else (503, f"no healthy backend for '{model_req}'", "routing"))
+        finalize(rid=rid, key=key, path=path, model_req=model_req, cand=None, status=status, stream=stream,
                  usage=None, est_prompt=est_prompt, completion_text="", t0=t0, ttft=None,
-                 fallback_from=fallback_from, req_body=None, client_ip=ip)
-        return _error(502, f"all backends serving '{model_req}' failed", "upstream", rid)
+                 fallback_from=fallback_from, req_body=None, client_ip=ip, queue_ms=queue_ms)
+        return _error(status, msg, kind, rid)
 
     # ---- tool proxy (non-LLM services behind the same keys/limits) ----------
 

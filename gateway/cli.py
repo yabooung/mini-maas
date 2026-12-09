@@ -47,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     kc.add_argument("--ip", help="comma-separated IPs/CIDRs allowed to use this key")
     kc.add_argument("--rate", type=int, help="requests per minute (default from config)")
     kc.add_argument("--backends", help="comma-separated backend names this key may use (default: any)")
+    kc.add_argument("--tier", choices=["service", "test", "dev"], default="dev",
+                    help="queue priority when backends are busy: service first, dev last (default dev)")
     keys.add_parser("list")
     kr = keys.add_parser("revoke")
     kr.add_argument("--id", type=int, required=True)
@@ -54,6 +56,9 @@ def main(argv: list[str] | None = None) -> int:
     kg.add_argument("--name", required=True)
     kg.add_argument("--rate", type=int)
     kg.add_argument("--backends", help="comma-separated backend names")
+    kt = keys.add_parser("set-tier")
+    kt.add_argument("--id", type=int, required=True)
+    kt.add_argument("--tier", choices=["service", "test", "dev"], required=True)
     kb = keys.add_parser("set-backends")
     kb.add_argument("--id", type=int, required=True)
     kb.add_argument("--backends", default="", help="comma-separated; empty = unrestricted")
@@ -141,15 +146,17 @@ def main(argv: list[str] | None = None) -> int:
             if a.kcmd == "create":
                 ips = [s.strip() for s in a.ip.split(",")] if a.ip else None
                 bes = [s.strip() for s in a.backends.split(",") if s.strip()] if a.backends else None
-                plain, rec = st.create_key(a.name, ips, a.rate, bes)
+                plain, rec = st.create_key(a.name, ips, a.rate, bes, a.tier)
                 print(f"id={rec.id} name={rec.name} key={plain}")
                 print("store this key now; it is not recoverable later", file=sys.stderr)
             elif a.kcmd == "list":
                 for r in st.list_keys():
                     flag = "REVOKED" if r.revoked else "active"
-                    print(f"{r.id}\t{r.prefix}…\t{r.name}\t{flag}\trate={r.rate_per_minute or 'default'}"
+                    print(f"{r.id}\t{r.prefix}…\t{r.name}\t{flag}\ttier={r.tier}\trate={r.rate_per_minute or 'default'}"
                           f"\tip={','.join(r.ip_allow) if r.ip_allow else 'any'}"
                           f"\tbackends={','.join(r.backends) if r.backends else 'any'}")
+            elif a.kcmd == "set-tier":
+                print(f"key {a.id}: tier={a.tier}" if st.set_tier(a.id, a.tier) else "no key with that id")
             elif a.kcmd == "set-backends":
                 bes = [s.strip() for s in a.backends.split(",") if s.strip()] or None
                 ok = st.set_backends(a.id, bes)

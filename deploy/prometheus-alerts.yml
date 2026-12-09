@@ -19,6 +19,15 @@ groups:
         expr: increase(mmaas_upstream_auth_failed_total[10m]) > 0
         labels: { severity: critical }
         annotations: { summary: "backend {{ $labels.backend }} rejects the gateway's key (401/403) — check its api_key / api_key_env" }
+      - alert: QueueTimeout
+        expr: increase(mmaas_queue_timeouts_total[10m]) > 0
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.tier }} requests gave up waiting for a free backend (503 queue_timeout) — every backend at its max_concurrency" }
+      - alert: ServiceQueueWaitHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(mmaas_queue_wait_seconds_bucket{tier="service"}[10m]))) > 30
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "service-tier requests wait > 30 s (p95) for a free backend — add capacity or move dev keys off" }
       - alert: LatencyP95High
         expr: histogram_quantile(0.95, sum by (le, backend) (rate(mmaas_request_latency_seconds_bucket[5m]))) > 8
         for: 2m

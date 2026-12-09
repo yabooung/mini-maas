@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     rate_per_minute INTEGER,
     created_at  REAL NOT NULL,
     revoked_at  REAL,
-    backends    TEXT
+    backends    TEXT,
+    tier        TEXT
 );
 CREATE TABLE IF NOT EXISTS usage (
     id          INTEGER PRIMARY KEY,
@@ -41,7 +42,8 @@ CREATE TABLE IF NOT EXISTS usage (
     usage_estimated   INTEGER NOT NULL DEFAULT 0,
     latency_ms  REAL NOT NULL,
     ttft_ms     REAL,
-    fallback_from TEXT
+    fallback_from TEXT,
+    queue_ms    REAL
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 CREATE INDEX IF NOT EXISTS usage_key ON usage(key_id, ts);
@@ -63,6 +65,7 @@ class KeyRecord:
     created_at: float
     revoked_at: float | None
     backends: tuple[str, ...] | None = None  # None = any backend; else only these (no fallback outside)
+    tier: str = "dev"  # queue priority: service < test < dev (unset rows read as dev)
     key_hash: str = field(default="", repr=False)  # seeds the per-key prefix-cache salt; never logged
 
     @property
@@ -87,6 +90,16 @@ class UsageRow:
     ttft_ms: float | None
     fallback_from: str | None = None
     ts: float | None = None
+    queue_ms: float | None = None
+
+
+TIERS = ("service", "test", "dev")
+
+
+def _check_tier(tier: str | None) -> str | None:
+    if tier is not None and tier not in TIERS:
+        raise ValueError(f"tier must be one of {', '.join(TIERS)} (got {tier!r})")
+    return tier
 
 
 def _hash(key: str) -> str:
@@ -108,6 +121,13 @@ class Storage:
         if "backends" not in cols:  # migrate ledgers created before per-key backend pinning
             self._conn.execute("ALTER TABLE api_keys ADD COLUMN backends TEXT")
             self._conn.commit()
+        if "tier" not in cols:  # 2026-12-10: queue priority per key
+            self._conn.execute("ALTER TABLE api_keys ADD COLUMN tier TEXT")
+            self._conn.commit()
+        ucols = {r["name"] for r in self._conn.execute("PRAGMA table_info(usage)")}
+        if "queue_ms" not in ucols:
+            self._conn.execute("ALTER TABLE usage ADD COLUMN queue_ms REAL")
+            self._conn.commit()
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -117,17 +137,17 @@ class Storage:
 
     def create_key(self, name: str, ip_allow: list[str] | None = None,
                    rate_per_minute: int | None = None,
-                   backends: list[str] | None = None) -> tuple[str, KeyRecord]:
+                   backends: list[str] | None = None, tier: str | None = None) -> tuple[str, KeyRecord]:
         """Create a key. Returns (plaintext_key, record). Plaintext is never stored."""
         plain = KEY_PREFIX + secrets.token_hex(24)
         prefix = plain[: len(KEY_PREFIX) + 8]
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO api_keys(key_hash,prefix,name,ip_allow,rate_per_minute,created_at,backends)"
-                " VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO api_keys(key_hash,prefix,name,ip_allow,rate_per_minute,created_at,backends,tier)"
+                " VALUES (?,?,?,?,?,?,?,?)",
                 (_hash(plain), prefix, name,
                  json.dumps(ip_allow) if ip_allow else None, rate_per_minute, time.time(),
-                 json.dumps(backends) if backends else None),
+                 json.dumps(backends) if backends else None, _check_tier(tier)),
             )
             self._conn.commit()
             rec = self.get_key(cur.lastrowid)
@@ -148,7 +168,8 @@ class Storage:
         return [self._row_to_key(r) for r in rows]
 
     def ensure_static_key(self, name: str, key_hash: str, rate_per_minute: int | None = None,
-                          backends: list[str] | None = None, ip_allow: list[str] | None = None) -> KeyRecord:
+                          backends: list[str] | None = None, ip_allow: list[str] | None = None,
+                          tier: str | None = None) -> KeyRecord:
         """Insert or update a key known only by its SHA-256 (from a mounted secret). Idempotent."""
         if len(key_hash) != 64 or any(c not in "0123456789abcdef" for c in key_hash):
             raise ValueError(f"static key '{name}': sha256 must be 64 lowercase hex chars")
@@ -158,18 +179,25 @@ class Storage:
             row = self._conn.execute("SELECT id FROM api_keys WHERE key_hash=?", (key_hash,)).fetchone()
             if row:
                 self._conn.execute(
-                    "UPDATE api_keys SET name=?, rate_per_minute=?, backends=?, ip_allow=?, revoked_at=NULL"
-                    " WHERE id=?", (name, rate_per_minute, bj, ij, row["id"]))
+                    "UPDATE api_keys SET name=?, rate_per_minute=?, backends=?, ip_allow=?, tier=?, revoked_at=NULL"
+                    " WHERE id=?", (name, rate_per_minute, bj, ij, _check_tier(tier), row["id"]))
                 key_id = row["id"]
             else:
                 key_id = self._conn.execute(
-                    "INSERT INTO api_keys(key_hash,prefix,name,ip_allow,rate_per_minute,created_at,backends)"
-                    " VALUES (?,?,?,?,?,?,?)",
-                    (key_hash, "static", name, ij, rate_per_minute, time.time(), bj)).lastrowid
+                    "INSERT INTO api_keys(key_hash,prefix,name,ip_allow,rate_per_minute,created_at,backends,tier)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    (key_hash, "static", name, ij, rate_per_minute, time.time(), bj, _check_tier(tier))).lastrowid
             self._conn.commit()
         rec = self.get_key(key_id)
         assert rec is not None
         return rec
+
+    def set_tier(self, key_id: int, tier: str) -> bool:
+        """Queue priority of a key: service (first) < test < dev (last)."""
+        with self._lock:
+            cur = self._conn.execute("UPDATE api_keys SET tier=? WHERE id=?", (_check_tier(tier), key_id))
+            self._conn.commit()
+        return cur.rowcount == 1
 
     def set_backends(self, key_id: int, backends: list[str] | None) -> bool:
         """Pin a key to these backends (None/empty = unrestricted)."""
@@ -218,6 +246,7 @@ class Storage:
             rate_per_minute=row["rate_per_minute"],
             created_at=row["created_at"], revoked_at=row["revoked_at"],
             backends=tuple(be) if be else None,
+            tier=row["tier"] or "dev",
             key_hash=row["key_hash"],
         )
 
@@ -227,12 +256,12 @@ class Storage:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO usage(ts,request_id,key_id,path,model_requested,model_actual,backend,"
-                "status,stream,prompt_tokens,completion_tokens,usage_estimated,latency_ms,ttft_ms,fallback_from)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "status,stream,prompt_tokens,completion_tokens,usage_estimated,latency_ms,ttft_ms,fallback_from,"
+                "queue_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (u.ts or time.time(), u.request_id, u.key_id, u.path, u.model_requested,
                  u.model_actual, u.backend, u.status, int(u.stream), u.prompt_tokens,
                  u.completion_tokens, int(u.usage_estimated), u.latency_ms, u.ttft_ms,
-                 u.fallback_from),
+                 u.fallback_from, u.queue_ms),
             )
             self._conn.commit()
 

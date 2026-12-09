@@ -26,6 +26,8 @@ class UpstreamState:
     gen_hang: set[str] = field(default_factory=set)    # GET /models still 200, completions never answer
     require_key: dict[str, str] = field(default_factory=dict)  # host -> key it demands (like vLLM --api-key)
     auth_seen: list[tuple[str, str | None]] = field(default_factory=list)  # (host, Authorization header)
+    gates: dict[str, asyncio.Event] = field(default_factory=dict)  # host -> completions wait for this
+    active: dict[str, int] = field(default_factory=dict)           # completions running per host now
 
 
 def make_upstream(state: UpstreamState) -> FastAPI:
@@ -55,6 +57,12 @@ def make_upstream(state: UpstreamState) -> FastAPI:
         state.calls.append({"host": host, "body": body})
         if host in state.gen_hang:
             await asyncio.sleep(30)  # longer than any test timeout
+        if host in state.gates:
+            state.active[host] = state.active.get(host, 0) + 1
+            try:
+                await state.gates[host].wait()
+            finally:
+                state.active[host] -= 1
         if host in state.down or host in state.gen_broken:
             return JSONResponse({"error": "down"}, status_code=503)
         if denied(request):

@@ -63,6 +63,7 @@ class HealthMonitor:
         self._drained: dict[str, dict] = {}
         # Why the last check or request failed, so an alert can be explained without reading logs.
         self._last_error: dict[str, dict] = {}
+        self.on_tick: Callable[[], None] | None = None  # set by the app: let the queue re-check backends
 
     # ---- state ------------------------------------------------------------
 
@@ -220,11 +221,15 @@ class HealthMonitor:
         self.refresh_drained()
         await self._probe_models()
         await self._probe_generate(only_due=False)
+        if self.on_tick is not None:
+            self.on_tick()
 
     async def _loop(self) -> None:
         while True:
             self.refresh_drained()
             await self._probe_models()
+            if self.on_tick is not None:
+                self.on_tick()
             # Generation probes can take up to generate_timeout_seconds; run them beside the loop so a
             # hung backend never delays the 5 s /models probes of the others.
             if self._gen_task is None or self._gen_task.done():
