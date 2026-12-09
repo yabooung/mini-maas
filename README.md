@@ -23,7 +23,7 @@ client ──Bearer key──▶ gateway ──▶ llama-small   (Qwen2.5-0.5B, 
 
 This is a small reference implementation, not a replacement for a full gateway product. If you run many providers or need an admin UI, teams, budgets and a Postgres-backed ledger, use [LiteLLM Proxy](https://github.com/BerriAI/litellm) or a managed gateway. Use this when you self-host one to three OpenAI-compatible servers and want keys, metering, fallback and metrics in ~1,500 lines you can read in an afternoon, with no database server.
 
-Status (2026-10): in production; unit tests and `kustomize build` pass in CI. The `docker compose` quick start and the kind deployment were run end to end from a fresh clone on 2026-10-09 (Apple Silicon, Docker Desktop 27.5, kind 0.33); that run found and fixed four problems — fixed host ports colliding with local services, API keys living in a per-pod SQLite so half of the requests to a 2-replica Service got `401`, an invalid YAML line from `keys gen`, and failed requests being flagged as estimated usage. The inference benchmark scripts (`bench/run_llama_matrix.sh`) have **not** been run yet.
+Status (2026-12): in production; unit tests and `kustomize build` pass in CI. The `docker compose` quick start and the kind deployment were run end to end from a fresh clone on 2026-10-09 (Apple Silicon, Docker Desktop 27.5, kind 0.33); that run found and fixed four problems — fixed host ports colliding with local services, API keys living in a per-pod SQLite so half of the requests to a 2-replica Service got `401`, an invalid YAML line from `keys gen`, and failed requests being flagged as estimated usage. The inference benchmark scripts (`bench/run_llama_matrix.sh`) have **not** been run yet.
 
 ## What it does
 
@@ -33,7 +33,10 @@ Status (2026-10): in production; unit tests and `kustomize build` pass in CI. Th
 | Rate limit | token bucket per key (capacity = N/min), `429` + `Retry-After` |
 | Metering | prompt/completion tokens from the backend's `usage` (streaming via `stream_options.include_usage`); if a backend sends none, counts are **estimated and flagged** (`usage_estimated=1`) so billing drift is visible, not silent |
 | Routing | requested model/alias → candidate backends ordered by priority; backends whose context is too small for the (estimated) input are skipped; `413` above a hard limit |
-| Fallback | connect error or `5xx` before the first byte → next candidate; backend marked unhealthy after N failures and probed back to health |
+| Fallback | connect error, `5xx`, or the backend refusing the gateway's own key (`401`/`403`) before the first byte → next candidate; backend marked unhealthy after N failures and probed back to health; the last failure reason is shown per backend |
+| Backend keys | `api_key`, or `api_key_env` to read it from the gateway's environment so it never sits in the YAML; health probes send it too (a wrong key reads as *down*, not as healthy) |
+| Maintenance | `mmaas backends drain NAME [--wait S]` stops routing new requests to a backend (requests in flight finish; health is still probed; the unhealthy alert is suppressed), `undrain` puts it back — e.g. while its GPU runs a training job |
+| Live config | `mmaas reload` (SIGHUP) re-reads backends, tools and rate limits without a restart; an invalid file is rejected and the running config kept; `mmaas wait-idle` waits for zero requests in flight before a restart |
 | Streaming | SSE passthrough with TTFT measured at the gateway; usage captured from the final chunk |
 | Logging | meta log (who/what/when/how long, no prompt text) always; body log opt-in and separate |
 | Metrics | requests, latency & TTFT histograms, tokens, estimated-usage rows, fallbacks, rate-limited, auth failures, backend health, in-flight |
@@ -68,7 +71,7 @@ curl -s localhost:18000/v1/chat/completions -H "Authorization: Bearer $(head -1 
 Tests (no models needed — a fake upstream is driven in-process):
 
 ```bash
-pip install -e .[dev] && pytest -q      # 26 tests: auth, IP, rate limit, routing, fallback, recovery, key pinning, static keys, cache salt, metering, streaming, tools, metrics
+pip install -e .[dev] && pytest -q      # 38 tests: auth, IP, rate limit, routing, fallback, recovery, key pinning, static keys, cache salt, generation probe, backend keys, drain, live reload, metering, streaming, tools, metrics
 ```
 
 ## Measurements
@@ -102,24 +105,24 @@ With a 60 s termination grace, 2 of 1,500 requests took ~55 s: they went out on 
 ## CI/CD
 
 ```
-push / PR ─▶ ci.yml (ubuntu-latest)                     main ─▶ deploy.yml (self-hosted runner on the VM)
-  ruff · pytest · kustomize build                           rsync → /opt/mini-maas  (gateway.yaml, data/ untouched)
-  docker build → container smoke (/healthz, /v1/models)     deploy/vm/deploy.sh  MODE=bluegreen
-  main: push ghcr.io/<repo>:<sha>, :latest                    build → start idle color (8011|8012) → /readyz + /v1/models
-                                                               → nginx upstream swap + reload (no dropped connections)
-                                                               → drain 20s → stop old → keep last 3 images
-                                                             deploy.sh rollback [<sha>]
+push / PR ─▶ ci.yml (ubuntu-latest)                     deploy: deploy/vm/deploy.sh, run on the VM by hand
+  ruff · pytest · kustomize build                           build image → validate the config with the new image
+  docker build → container smoke (/healthz, /v1/models)     → wait until 0 requests in flight (mmaas_inflight_requests)
+  main: push ghcr.io/<repo>:<sha>, :latest                    → stop (70 s grace) → start the new container
+                                                               → /readyz + /v1/models, else roll back to the old one
 ```
 
-* `ci.yml` is in this repo. The deploy workflow and the per-host configs (`deploy/<host>/`) are site-specific (internal addresses, runner labels) and are kept out of the public tree; the diagram above is what they do.
-* CD only runs after CI succeeds on `main` (`workflow_run`); `workflow_dispatch` allows `mode=recreate` (plain `docker run` on :8010, seconds of gap) where nginx is not set up.
-* Secrets never enter GitHub: the config and the key/usage ledger live only on the VM; the runner is self-hosted so no SSH key is stored as a secret (same pattern as the service this gateway fronts).
-* Readiness gates the switch: a new color that cannot reach any backend never takes traffic, and the previous image tag is recorded for `rollback`.
+* `ci.yml` is in this repo. The deploy script and the per-host configs (`deploy/<host>/`) are site-specific (internal addresses) and kept out of the public tree.
+* New connections see a gap of a few seconds during the swap; requests already running are not cut (the script waits for them). Config-only changes need no deploy: `mmaas reload`.
+* Secrets never enter GitHub: the config, backend keys and the key/usage ledger live only on the VM.
+* Correction (2026-12): earlier versions of this section described a blue-green nginx swap run by a self-hosted runner. It was designed but never deployed; the section now describes what runs.
 
 ## Design notes
 
 * **Estimate, then meter.** Token counts for *routing* are a cheap estimate (CJK ≈ 1 token/char, else ≈ 4 chars/token) because routing happens before the backend tokenizes. Token counts for the *ledger* come from the backend. The two are never mixed: estimated ledger rows are flagged and alerted on (`UsageEstimatedRatioHigh`).
 * **Fallback only before the first byte.** Once a streamed response has started, the client has state; the gateway finishes or fails that stream rather than silently switching models mid-answer.
+* **An upstream `401` is the gateway's fault.** The caller's key is checked at the gateway and never forwarded, so a backend that answers `401`/`403` is rejecting the gateway's own key: that backend is broken, the request falls back, and the caller gets `502`/`503` — never a `401` it cannot fix.
+* **Drained is not unhealthy.** Maintenance is a decision, failure is a fact; keeping them apart lets probes stay truthful while alerts stay quiet for planned work.
 * **Health is reported from the data path, not just the probe.** A `5xx`/connect failure marks the backend immediately; the probe only restores it. This keeps the fallback window at one request, not one probe interval.
 * **Two log tiers.** Prompt bodies are PII-bearing; they go to a separate, opt-in file with its own retention. The always-on log has everything needed for billing and debugging except the text.
 * **One replica = one bucket set.** The rate limiter is in-memory; for N replicas it either over-admits N× or moves to Redis. The ledger is SQLite for the same reason. Both are documented limits, not surprises.
@@ -128,7 +131,7 @@ push / PR ─▶ ci.yml (ubuntu-latest)                     main ─▶ deploy.y
 
 ```
 gateway/     app.py (proxy) · auth.py · router.py · health.py · ratelimit.py · storage.py · metrics.py · reqlog.py · cli.py
-tests/       in-process fake upstream (two virtual hosts) + 19 tests
+tests/       in-process fake upstream (two virtual hosts) + 38 tests
 deploy/      compose/ · k8s/ (kustomize, kind, grafana dashboard + provisioning) · prometheus-alerts.yml
 bench/       loadgen.py · analyze_loadgen.py · rolling_update.sh · llama_bench.py · run_llama_matrix.sh · qa_small.jsonl · report.py
 ```
