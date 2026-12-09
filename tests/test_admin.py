@@ -58,7 +58,7 @@ async def test_page_fonts_and_access_control(upstream_state, tmp_path):
 async def test_keys_create_once_update_limits_revoke_and_audit(upstream_state, tmp_path):
     c, gws, up, st, A = await make(upstream_state, tmp_path)
     r = await c.post("/admin/api/keys", headers=A, json={
-        "name": "dev-app", "tier": "test", "backends": ["llama-medium"], "max_concurrent": 2,
+        "name": "team-dev", "tier": "test", "backends": ["llama-medium"], "max_concurrent": 2,
         "daily_tokens": 1000, "expires": "2099-12-31"})
     assert r.status_code == 200
     plain, rec = r.json()["key"], r.json()["record"]
@@ -83,7 +83,7 @@ async def test_keys_create_once_update_limits_revoke_and_audit(upstream_state, t
     me = [k for k in (await c.get("/admin/api/keys", headers=A)).json()["keys"] if k["name"] == "ops"][0]
     assert (await c.post(f"/admin/api/keys/{me['id']}/revoke", headers=A)).status_code == 400
     acts = [(x["actor"], x["action"], x["target"]) for x in (await c.get("/admin/api/audit", headers=A)).json()["rows"]]
-    assert ("admin:ops", "keys.create", "dev-app") in acts and ("admin:ops", "keys.revoke", "dev-app") in acts
+    assert ("admin:ops", "keys.create", "team-dev") in acts and ("admin:ops", "keys.revoke", "team-dev") in acts
     await done(c, up, st)
 
 
