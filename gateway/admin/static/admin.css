@@ -1,0 +1,73 @@
+/* Fonts are served by the gateway itself (no CDN): Pretendard for Korean, IBM Plex Mono for code.
+   Latin text and digits use Arial from the system. Regular and Bold only. */
+@font-face { font-family: Pretendard; font-weight: 400; font-display: swap;
+  src: url("/admin/static/fonts/Pretendard-Regular.woff2") format("woff2"); }
+@font-face { font-family: Pretendard; font-weight: 700; font-display: swap;
+  src: url("/admin/static/fonts/Pretendard-Bold.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap;
+  src: url("/admin/static/fonts/IBMPlexMono-Regular.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 700; font-display: swap;
+  src: url("/admin/static/fonts/IBMPlexMono-Bold.woff2") format("woff2"); }
+
+:root {
+  --ink: #1d2433; --muted: #5d6677; --line: #d9dde5; --bg: #f5f6f8; --panel: #ffffff;
+  --accent: #2456c9; --ok: #17803d; --bad: #b42318; --warn: #a15c00; --off: #6b7280;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-size: 14px; line-height: 1.5;
+  font-family: Arial, Pretendard, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+code, .mono, input.mono { font-family: "IBM Plex Mono", Consolas, monospace; font-size: 13px; }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 16px; margin: 0 0 12px; }
+h3 { font-size: 14px; margin: 20px 0 8px; }
+
+.top { display: flex; justify-content: space-between; align-items: center; padding: 12px 20px;
+  background: var(--panel); border-bottom: 1px solid var(--line); }
+.who { color: var(--muted); display: flex; gap: 12px; align-items: center; }
+.tabs { display: flex; gap: 4px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.tabs button { border: 0; background: none; padding: 10px 14px; font: inherit; color: var(--muted); cursor: pointer;
+  border-bottom: 2px solid transparent; }
+.tabs button.on { color: var(--ink); font-weight: 700; border-bottom-color: var(--accent); }
+main { padding: 16px 20px 40px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 16px; }
+.login { max-width: 520px; margin: 40px auto; }
+
+.summary { display: flex; flex-wrap: wrap; gap: 24px; margin-bottom: 16px; }
+.summary div { min-width: 120px; }
+.summary b { display: block; font-size: 20px; }
+.summary span { color: var(--muted); }
+
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 700; white-space: nowrap; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr:hover td { background: #fafbfc; }
+.wrap { overflow-x: auto; }
+
+.st { font-weight: 700; white-space: nowrap; }
+.st.ok { color: var(--ok); } .st.bad { color: var(--bad); } .st.off { color: var(--off); } .st.warn { color: var(--warn); }
+.small { color: var(--muted); font-size: 12px; }
+.error { color: var(--bad); white-space: pre-wrap; }
+.note { color: var(--muted); }
+
+button, .btn { font: inherit; padding: 5px 12px; border: 1px solid var(--line); border-radius: 4px; background: #fff;
+  color: var(--ink); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--bad); border-color: #e8b4b0; }
+button:disabled { opacity: .5; cursor: default; }
+td button { padding: 2px 8px; margin: 0 4px 2px 0; }
+
+form.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px;
+  padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: #fbfcfd; margin-bottom: 16px; }
+form.grid .full { grid-column: 1 / -1; }
+label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
+label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--ink); }
+input, select, textarea { font: inherit; color: var(--ink); padding: 5px 8px; border: 1px solid var(--line);
+  border-radius: 4px; background: #fff; }
+textarea { min-height: 54px; }
+.checks { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.reveal { border: 1px solid var(--warn); background: #fff8eb; padding: 12px; border-radius: 6px; margin-bottom: 16px; }
+.reveal code { display: block; margin: 6px 0; word-break: break-all; }
+.result { border: 1px solid var(--line); background: #f7faf7; padding: 10px; border-radius: 6px; margin-bottom: 16px;
+  white-space: pre-wrap; }

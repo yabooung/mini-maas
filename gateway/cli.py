@@ -203,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     kc.add_argument("--ip", help="comma-separated IPs/CIDRs allowed to use this key")
     kc.add_argument("--rate", type=int, help="requests per minute (default from config)")
     kc.add_argument("--backends", help="comma-separated backend names this key may use (default: any)")
+    kc.add_argument("--admin", action="store_true", help="may open the admin page /admin (keys, limits, backends)")
     kc.add_argument("--tier", choices=["service", "test", "dev"], default="dev",
                     help="queue priority when backends are busy: service first, dev last (default dev)")
     keys.add_parser("list")
@@ -345,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.kcmd == "create":
                 ips = [s.strip() for s in a.ip.split(",")] if a.ip else None
                 bes = [s.strip() for s in a.backends.split(",") if s.strip()] if a.backends else None
-                plain, rec = st.create_key(a.name, ips, a.rate, bes, a.tier)
+                plain, rec = st.create_key(a.name, ips, a.rate, bes, a.tier, admin=a.admin)
                 print(f"id={rec.id} name={rec.name} key={plain}")
                 print("store this key now; it is not recoverable later", file=sys.stderr)
             elif a.kcmd == "list":
@@ -353,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
                     flag = "REVOKED" if r.revoked else "active"
                     if r.expires_at is not None and not r.revoked and time.time() >= r.expires_at:
                         flag = "EXPIRED"
+                    flag += "+admin" if r.admin else ""
                     print(f"{r.id}\t{r.prefix}…\t{r.name}\t{flag}\ttier={r.tier}\trate={r.rate_per_minute or 'default'}"
                           f"\tip={','.join(r.ip_allow) if r.ip_allow else 'any'}"
                           f"\tbackends={','.join(r.backends) if r.backends else 'any'}")
@@ -439,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
                 ts = _fmt_ts(r["ts"], cfg)
                 print(f"{ts}\t{r['actor']}\t{r['action']}\t{r['target'] or '-'}\t{r['detail'] or ''}")
         elif a.cmd == "usage":
-            rows = st.usage_report(_since(a.since), a.by)
+            rows = st.usage_report(_since(a.since), a.by, cfg.ratelimit.quota_utc_offset_hours)
             if a.json:
                 print(json.dumps(rows, ensure_ascii=False, indent=1))
             else:

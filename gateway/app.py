@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import metrics
+from .admin_api import build_admin_router
 from .auth import require_key
 from .backend_admin import effective_backends
 from .config import GatewayConfig, load_config
@@ -234,6 +235,18 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     app = FastAPI(title="mini-maas gateway", lifespan=lifespan)
     app.state.gw = state
     app.state.reload_config = reload_config
+
+    def refresh_backends():
+        """After an admin change in the DB: apply the backend list now (no file re-read). Returns a probe
+        to await so a new backend is checked at once instead of at the next health tick."""
+        cfg.routing.backends = effective_backends(cfg.routing, storage, log)
+        state.router.update(cfg.routing)
+        health.update_backends(cfg.routing.backends)
+        health.refresh_drained()
+        state.scheduler.update_backends(cfg.routing.backends, cfg.routing.affinity_ttl_seconds)
+        return health.probe_once()
+
+    app.include_router(build_admin_router(state, refresh_backends))
 
     # ---- plumbing ---------------------------------------------------------
 

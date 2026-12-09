@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>mini-maas 관리</title>
+<link rel="stylesheet" href="/admin/static/admin.css">
+<script src="/admin/static/admin.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>mini-maas 관리</h1>
+  <div class="who" id="who"></div>
+</header>
+
+<section id="login" class="panel login" hidden>
+  <h2>관리자 키로 들어가기</h2>
+  <p class="note">관리자 키는 <code>mmaas keys create --name 이름 --admin</code>으로 만든다. 키는 이 탭에만 기억되고 탭을 닫으면 지워진다.</p>
+  <form id="login-form" autocomplete="off">
+    <label>관리자 키 <input type="password" id="login-key" required spellcheck="false"></label>
+    <button type="submit">들어가기</button>
+  </form>
+  <p class="error" id="login-error"></p>
+</section>
+
+<nav id="tabs" class="tabs" hidden>
+  <button data-tab="overview" class="on">현황</button>
+  <button data-tab="keys">키</button>
+  <button data-tab="backends">서버</button>
+  <button data-tab="usage">사용량</button>
+  <button data-tab="requests">요청 기록</button>
+  <button data-tab="audit">변경 기록</button>
+</nav>
+
+<main id="main" hidden>
+  <section id="tab-overview" class="panel"></section>
+  <section id="tab-keys" class="panel" hidden></section>
+  <section id="tab-backends" class="panel" hidden></section>
+  <section id="tab-usage" class="panel" hidden></section>
+  <section id="tab-requests" class="panel" hidden></section>
+  <section id="tab-audit" class="panel" hidden></section>
+</main>
+</body>
+</html>

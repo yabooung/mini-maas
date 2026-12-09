@@ -30,3 +30,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["gateway*"]
+
+[tool.setuptools.package-data]
+gateway = ["admin/static/*", "admin/static/fonts/*"]

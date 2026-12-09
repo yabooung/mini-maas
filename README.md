@@ -39,6 +39,7 @@ Status (2026-12): in production; unit tests and `kustomize build` pass in CI. Th
 | Backend keys | `api_key`, or `api_key_env` to read it from the gateway's environment so it never sits in the YAML; health probes send it too (a wrong key reads as *down*, not as healthy) |
 | Maintenance | `mmaas backends drain NAME [--wait S]` stops routing new requests to a backend (requests in flight finish; health is still probed; the unhealthy alert is suppressed), `undrain` puts it back — e.g. while its GPU runs a training job |
 | Backend list | `routing.backends_store: db` keeps the list in the gateway DB (seeded once from the YAML): `mmaas backends add NAME --base-url URL [--key-env VAR \| --key-stdin]` checks the live server first — key accepted, models listed, a 1-token generation succeeds — and fills `models` and `max_input_tokens` (85 % of vLLM's `max_model_len`) from it; `backends set` changes fields; `backends remove` refuses when a model name would be left with no backend, else drains, waits for 0 in flight and deletes; every change is in `mmaas audit`; `backends export` prints the list as YAML without keys. With the default `yaml` store the YAML stays the list |
+| Admin page | `/admin` (served by the gateway, fonts included, no CDN; strict CSP): overview (servers with state, slots in use / cap, last error; queue by tier; today's requests, errors, tokens), keys (create — plaintext shown once —, tier, allowed backends, every limit, expiry, revoke), servers (add with a check-only button, edit, drain/undrain, remove), usage by key / server / model / day, the latest 200 requests (no prompt text), and the audit log. Only keys created with `mmaas keys create --admin` get in; every change is audited as `admin:<name>` |
 | Live config | `mmaas reload` (SIGHUP) re-reads backends, tools and rate limits without a restart; an invalid file is rejected and the running config kept; `mmaas wait-idle` waits for zero requests in flight before a restart |
 | Streaming | SSE passthrough with TTFT measured at the gateway; usage captured from the final chunk |
 | Logging | meta log (who/what/when/how long, no prompt text) always; body log opt-in and separate |
@@ -74,7 +75,7 @@ curl -s localhost:18000/v1/chat/completions -H "Authorization: Bearer $(head -1 
 Tests (no models needed — a fake upstream is driven in-process):
 
 ```bash
-pip install -e .[dev] && pytest -q      # 59 tests: auth, IP, rate limit, backend list (add/set/remove, seed, audit), key limits (concurrency, tokens/min, day/month quota, expiry), routing, fallback, recovery, key pinning, static keys, cache salt, generation probe, backend keys, drain, live reload, queue (caps, overflow, tiers, timeout, slot release), metering, streaming, tools, metrics
+pip install -e .[dev] && pytest -q      # 63 tests: auth, IP, rate limit, admin API (access, keys, backends), backend list (add/set/remove, seed, audit), key limits (concurrency, tokens/min, day/month quota, expiry), routing, fallback, recovery, key pinning, static keys, cache salt, generation probe, backend keys, drain, live reload, queue (caps, overflow, tiers, timeout, slot release), metering, streaming, tools, metrics
 ```
 
 ## Measurements
@@ -138,7 +139,7 @@ push / PR ─▶ ci.yml (ubuntu-latest)                     deploy: deploy/vm/de
 
 ```
 gateway/     app.py (proxy) · auth.py · router.py · health.py · ratelimit.py · storage.py · metrics.py · reqlog.py · cli.py
-tests/       in-process fake upstream (virtual hosts, held responses) + 59 tests
+tests/       in-process fake upstream (virtual hosts, held responses) + 63 tests
 deploy/      compose/ · k8s/ (kustomize, kind, grafana dashboard + provisioning) · prometheus-alerts.yml
 bench/       loadgen.py · analyze_loadgen.py · rolling_update.sh · llama_bench.py · run_llama_matrix.sh · qa_small.jsonl · report.py
 ```

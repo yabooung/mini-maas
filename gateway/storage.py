@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     tokens_per_minute INTEGER,
     daily_tokens INTEGER,
     monthly_tokens INTEGER,
-    expires_at  REAL
+    expires_at  REAL,
+    admin       INTEGER
 );
 CREATE TABLE IF NOT EXISTS usage (
     id          INTEGER PRIMARY KEY,
@@ -92,6 +93,7 @@ class KeyRecord:
     daily_tokens: int | None = None       # per local day (gateway's quota time zone)
     monthly_tokens: int | None = None     # per local calendar month
     expires_at: float | None = None       # epoch seconds; after it the key is refused (401 key_expired)
+    admin: bool = False                   # may use /admin (keys, limits, backends); create with --admin
     key_hash: str = field(default="", repr=False)  # seeds the per-key prefix-cache salt; never logged
 
     @property
@@ -151,7 +153,8 @@ class Storage:
             self._conn.execute("ALTER TABLE api_keys ADD COLUMN tier TEXT")
             self._conn.commit()
         for col, typ in (("max_concurrent", "INTEGER"), ("tokens_per_minute", "INTEGER"),
-                         ("daily_tokens", "INTEGER"), ("monthly_tokens", "INTEGER"), ("expires_at", "REAL")):
+                         ("daily_tokens", "INTEGER"), ("monthly_tokens", "INTEGER"), ("expires_at", "REAL"),
+                         ("admin", "INTEGER")):
             if col not in cols:  # 2026-12-10: per-key limits beyond requests/minute
                 self._conn.execute(f"ALTER TABLE api_keys ADD COLUMN {col} {typ}")
                 self._conn.commit()
@@ -168,17 +171,18 @@ class Storage:
 
     def create_key(self, name: str, ip_allow: list[str] | None = None,
                    rate_per_minute: int | None = None,
-                   backends: list[str] | None = None, tier: str | None = None) -> tuple[str, KeyRecord]:
+                   backends: list[str] | None = None, tier: str | None = None,
+                   admin: bool = False) -> tuple[str, KeyRecord]:
         """Create a key. Returns (plaintext_key, record). Plaintext is never stored."""
         plain = KEY_PREFIX + secrets.token_hex(24)
         prefix = plain[: len(KEY_PREFIX) + 8]
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO api_keys(key_hash,prefix,name,ip_allow,rate_per_minute,created_at,backends,tier)"
-                " VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO api_keys(key_hash,prefix,name,ip_allow,rate_per_minute,created_at,backends,tier,admin)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
                 (_hash(plain), prefix, name,
                  json.dumps(ip_allow) if ip_allow else None, rate_per_minute, time.time(),
-                 json.dumps(backends) if backends else None, _check_tier(tier)),
+                 json.dumps(backends) if backends else None, _check_tier(tier), 1 if admin else None),
             )
             self._conn.commit()
             rec = self.get_key(cur.lastrowid)
@@ -370,7 +374,7 @@ class Storage:
             tier=row["tier"] or "dev",
             max_concurrent=row["max_concurrent"], tokens_per_minute=row["tokens_per_minute"],
             daily_tokens=row["daily_tokens"], monthly_tokens=row["monthly_tokens"],
-            expires_at=row["expires_at"],
+            expires_at=row["expires_at"], admin=bool(row["admin"]),
             key_hash=row["key_hash"],
         )
 
@@ -389,12 +393,12 @@ class Storage:
             )
             self._conn.commit()
 
-    def usage_report(self, since_ts: float, by: str = "key") -> list[dict]:
+    def usage_report(self, since_ts: float, by: str = "key", utc_offset_hours: float = 0.0) -> list[dict]:
         group = {
             "key": "k.name",
             "model": "u.model_actual",
             "backend": "u.backend",
-            "day": "date(u.ts,'unixepoch')",
+            "day": f"date(u.ts + {int(utc_offset_hours * 3600)},'unixepoch')",  # local day
         }[by]
         rows = self._conn.execute(
             f"SELECT {group} AS grp, COUNT(*) AS requests,"
@@ -406,6 +410,22 @@ class Storage:
             " WHERE u.ts>=? GROUP BY grp ORDER BY requests DESC",
             (since_ts,),
         ).fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_requests(self, limit: int = 200, key_id: int | None = None, errors_only: bool = False) -> list[dict]:
+        """Latest ledger rows with the key name (no prompt text — the ledger has none)."""
+        where, args = [], []
+        if key_id is not None:
+            where.append("u.key_id=?")
+            args.append(key_id)
+        if errors_only:
+            where.append("u.status>=400")
+        sql = ("SELECT u.ts, u.request_id, k.name AS key, u.path, u.model_requested, u.model_actual, u.backend,"
+               " u.status, u.stream, u.prompt_tokens, u.completion_tokens, u.usage_estimated, u.latency_ms,"
+               " u.ttft_ms, u.queue_ms, u.fallback_from FROM usage u LEFT JOIN api_keys k ON k.id=u.key_id"
+               + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY u.id DESC LIMIT ?")
+        with self._lock:
+            rows = self._conn.execute(sql, (*args, limit)).fetchall()
         return [dict(r) for r in rows]
 
     def usage_rows(self, since_ts: float, key_id: int | None = None) -> list[dict]:
