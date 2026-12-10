@@ -65,6 +65,26 @@ async def test_long_input_skips_small_context_backend(gw, key, upstream_state):
     assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium"
 
 
+async def test_large_requested_output_prefers_backend_with_room(gw, key, upstream_state):
+    # vLLM refuses input + max_tokens over its context with a 400 that is not retried elsewhere, so a
+    # request asking for more output than the small backend has room for goes to the bigger one
+    c, _ = gw
+    plain, _ = key
+    for field in ("max_tokens", "max_completion_tokens"):
+        r = await c.post("/v1/chat/completions", json={**CHAT, field: 100}, headers=auth(plain))
+        assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-medium", field
+    r = await c.post("/v1/chat/completions", json={**CHAT, "max_tokens": 32}, headers=auth(plain))
+    assert r.headers["X-MMaaS-Backend"] == "llama-small"  # room enough: unchanged
+
+
+async def test_large_output_still_routed_when_no_backend_has_room(gw, key, upstream_state):
+    # only a preference: with no backend roomy enough, route as before instead of refusing
+    c, _ = gw
+    plain, _ = key
+    r = await c.post("/v1/chat/completions", json={**CHAT, "max_tokens": 100_000}, headers=auth(plain))
+    assert r.status_code == 200 and r.headers["X-MMaaS-Backend"] == "llama-small"
+
+
 async def test_fallback_on_5xx_and_backend_marked_unhealthy(gw, key, upstream_state):
     c, state = gw
     plain, rec = key

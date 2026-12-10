@@ -27,7 +27,14 @@ from .health import UPSTREAM_AUTH_FAILED, HealthMonitor, status_error
 from .limits import KeyLimits, LimitExceeded
 from .ratelimit import TokenBucketLimiter
 from .reqlog import RequestLogger
-from .router import Candidate, RouteError, Router, estimate_request_tokens, estimate_tokens
+from .router import (
+    Candidate,
+    RouteError,
+    Router,
+    estimate_request_tokens,
+    estimate_tokens,
+    requested_output_tokens,
+)
 from .scheduler import NoBackend, QueueTimeout, Scheduler
 from .storage import KeyRecord, Storage, UsageRow
 
@@ -365,7 +372,8 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         stream = bool(body.get("stream"))
         est_prompt = estimate_request_tokens(body)
         try:
-            cands = state.router.candidates(model_req, est_prompt, key.backends)
+            cands = state.router.candidates(model_req, est_prompt, key.backends,
+                                            output_tokens=requested_output_tokens(body))
         except RouteError as e:
             finalize(rid=rid, key=key, path=path, model_req=model_req, cand=None, status=e.status,
                      stream=stream, usage=None, est_prompt=est_prompt, completion_text="", t0=t0,

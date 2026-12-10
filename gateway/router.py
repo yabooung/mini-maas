@@ -54,6 +54,16 @@ def estimate_request_tokens(body: dict) -> int:
     return estimate_tokens(str(p))
 
 
+def requested_output_tokens(body: dict) -> int:
+    """The output length the caller asked for (`max_tokens` / `max_completion_tokens`), 0 when not given."""
+    n = 0
+    for k in ("max_tokens", "max_completion_tokens"):
+        v = body.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            n = max(n, v)
+    return n
+
+
 class Router:
     def __init__(self, cfg: RoutingCfg, health: HealthMonitor):
         self._cfg = cfg
@@ -64,9 +74,15 @@ class Router:
         self._cfg = cfg
 
     def candidates(self, requested_model: str, input_tokens: int,
-                   allowed: tuple[str, ...] | None = None) -> list[Candidate]:
+                   allowed: tuple[str, ...] | None = None, output_tokens: int = 0) -> list[Candidate]:
         """`allowed` pins a caller to specific backends (e.g. experiments that must not silently fall back
-        to a different quantization). Outside that set nothing is tried, so the caller gets 503 instead."""
+        to a different quantization). Outside that set nothing is tried, so the caller gets 503 instead.
+
+        `output_tokens` is the output length the caller asked for. vLLM refuses input + max_tokens over its
+        context with a 400, which is the caller's answer (4xx is not retried on another backend), so
+        backends with room for both are preferred. `max_input_tokens` is ~85 % of the context, which makes
+        it a safe in+out budget. Only a preference: when no healthy backend has that room the request is
+        routed as before rather than refused, since it may still fit."""
         if input_tokens > self._cfg.max_input_tokens_hard:
             raise RouteError(413, f"input of ~{input_tokens} tokens exceeds hard limit "
                                   f"{self._cfg.max_input_tokens_hard}")
@@ -93,6 +109,10 @@ class Router:
         healthy = [c for c in open_ if self._health.is_healthy(c.backend.name)]
         if not healthy:
             raise RouteError(503, f"no healthy backend for '{requested_model}'")
+        if output_tokens > 0:
+            roomy = [c for c in healthy if input_tokens + output_tokens <= c.backend.max_input_tokens]
+            if roomy:
+                return roomy
         return healthy
 
     def served_models(self) -> list[dict]:
