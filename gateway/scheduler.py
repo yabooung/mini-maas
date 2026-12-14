@@ -109,8 +109,8 @@ class Scheduler:
         # Quality first: the best priority with a free slot wins; a lower one only gets overflow. Within
         # one priority level (interchangeable servers) keep the caller where its prefix cache is, else
         # send it to the least loaded one.
-        best = min(c.backend.priority for c in eligible)
-        group = [c for c in eligible if c.backend.priority == best]
+        best = min(c.rank for c in eligible)
+        group = [c for c in eligible if c.rank == best]
         if prefer is not None:
             for c in group:
                 if c.backend.name == prefer:

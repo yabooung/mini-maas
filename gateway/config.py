@@ -72,6 +72,10 @@ class BackendCfg(BaseModel):
     # Take overflow when better (lower priority number) backends are full. false = a last-resort backend
     # (e.g. a slow fallback) that only gets work while every better candidate is down or drained.
     accept_overflow: bool = True
+    # Priority for particular requested names, overriding `priority` for them. Lets one server be first
+    # for everything while another stays first for one name: server A priority 5 and server B priority 10
+    # with name_priority {report-writer: 1} -> chat traffic goes to A first, report writing to B first.
+    name_priority: dict[str, int] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _key_from_env(self) -> "BackendCfg":
@@ -90,6 +94,10 @@ class BackendCfg(BaseModel):
         if target is not None and target in self.models:
             return target
         return None
+
+    def priority_for(self, requested: str) -> int:
+        """Priority of this backend for a requested name (lower = preferred)."""
+        return self.name_priority.get(requested, self.priority)
 
     @property
     def served_names(self) -> list[str]:

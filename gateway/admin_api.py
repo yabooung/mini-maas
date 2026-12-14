@@ -61,6 +61,7 @@ class BackendIn(BaseModel):
     models: list[str] | None = None
     aliases: dict[str, str] | None = None
     priority: int | None = None
+    name_priority: dict[str, int] | None = None   # replaces the whole map; {} clears it
     max_input_tokens: int | None = Field(default=None, ge=1)
     max_concurrency: int | None = Field(default=None, ge=0)  # 0 = no cap
     accept_overflow: bool | None = None
@@ -227,8 +228,8 @@ def build_admin_router(state, refresh_backends) -> APIRouter:
             fields["api_key_env"] = body.api_key_env
         elif old is not None and not old.api_key_env:
             key = old.api_key
-        for f in ("base_url", "models", "aliases", "priority", "max_input_tokens", "accept_overflow", "cache_salt",
-                  "probe_generate", "timeout_seconds"):
+        for f in ("base_url", "models", "aliases", "priority", "name_priority", "max_input_tokens", "accept_overflow",
+                  "cache_salt", "probe_generate", "timeout_seconds"):
             v = getattr(body, f)
             if v is not None:
                 fields[f] = v
@@ -342,10 +343,25 @@ def build_admin_router(state, refresh_backends) -> APIRouter:
                                                 "type": "invalid_request"}}) from None
         return {"since": t0, "by": by, "rows": st.usage_report(t0, by, state.cfg.ratelimit.quota_utc_offset_hours)}
 
+    def local_day(spec: str, name: str) -> float:
+        """'YYYY-MM-DD' -> that day's local midnight (quota time zone, KST by default) as a Unix time."""
+        try:
+            return datetime.strptime(spec.strip(), "%Y-%m-%d").replace(tzinfo=tz).timestamp()
+        except ValueError:
+            raise HTTPException(400, {"error": {"message": f"{name} must be YYYY-MM-DD",
+                                                "type": "invalid_request"}}) from None
+
     @r.get("/admin/api/requests")
     async def requests_(limit: int = 200, key_id: int | None = None, errors_only: bool = False,
+                        before_id: int | None = None, date_from: str | None = None, date_to: str | None = None,
                         _: KeyRecord = Depends(require_admin)):
-        return {"rows": st.recent_requests(max(1, min(limit, 1000)), key_id, errors_only)}
+        """Request log, newest first. `before_id` = the `next_before` of the previous page ("more"); `date_from` and
+        `date_to` are local days, both included. `next_before` is null when there is nothing older."""
+        limit = max(1, min(limit, 1000))
+        since = local_day(date_from, "date_from") if date_from else None
+        until = local_day(date_to, "date_to") + 86400 if date_to else None   # through the end of that day
+        rows = st.recent_requests(limit, key_id, errors_only, before_id=before_id, since_ts=since, until_ts=until)
+        return {"rows": rows, "next_before": rows[-1]["id"] if len(rows) == limit else None}
 
     @r.get("/admin/api/audit")
     async def audit(limit: int = 100, _: KeyRecord = Depends(require_admin)):

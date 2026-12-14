@@ -279,3 +279,57 @@ async def test_client_gone_before_first_byte_frees_slot_and_is_recorded(upstream
     await c.aclose()
     await up.aclose()
     st.close()
+
+
+def cfg_name_priority() -> dict:
+    """A fast small-context server first for everything, a long-context server first only for `report-writer`.
+
+    big: 1 slot, long context; small: 2 slots, short context. Both serve `m` and `report-writer`.
+    """
+    raw = copy.deepcopy(CONFIG)
+    raw["routing"] = {
+        "backends": [
+            {"name": "big", "base_url": "http://big/v1", "models": [M], "aliases": {"report-writer": M},
+             "max_input_tokens": 8192, "priority": 10, "max_concurrency": 1, "name_priority": {"report-writer": 1}},
+            {"name": "small", "base_url": "http://small/v1", "models": [M], "aliases": {"report-writer": M},
+             "max_input_tokens": 1000, "priority": 5, "max_concurrency": 2},
+        ],
+        "max_input_tokens_hard": 16384, "queue_timeout_seconds": 5,
+    }
+    return raw
+
+
+async def test_name_priority_default_to_small_reports_to_big_first(upstream_state):
+    c, gws, up, st = await make_gw(cfg_name_priority(), upstream_state)
+    k, _ = st.create_key("svc", tier="service")
+    r = await c.post("/v1/chat/completions", json=body("chat"), headers=auth(k))
+    assert r.headers["X-MMaaS-Backend"] == "small"                    # default: the small one first
+    rep = {"model": "report-writer", "messages": [{"role": "user", "content": "short report"}]}
+    r = await c.post("/v1/chat/completions", json=rep, headers=auth(k))
+    assert r.headers["X-MMaaS-Backend"] == "big"                       # report name: the big one first
+    # big busy: a short report overflows to small, a long one waits for big (does not fit small)
+    hold(upstream_state, "big")
+    busy = asyncio.create_task(c.post("/v1/chat/completions", json=rep, headers=auth(k)))
+    await settle()
+    r = await c.post("/v1/chat/completions", json=rep, headers=auth(k))
+    assert r.headers["X-MMaaS-Backend"] == "small"
+    long_rep = {"model": "report-writer", "messages": [{"role": "user", "content": "가" * 3000}]}
+    waiting = asyncio.create_task(c.post("/v1/chat/completions", json=long_rep, headers=auth(k)))
+    await settle()
+    assert gws.scheduler.snapshot()["waiting"]["service"] == 1
+    let_go(upstream_state, "big")
+    assert (await busy).headers["X-MMaaS-Backend"] == "big"
+    assert (await waiting).headers["X-MMaaS-Backend"] == "big"
+    await c.aclose()
+    await up.aclose()
+    st.close()
+
+
+def test_name_priority_cli_parsing():
+    from gateway.cli import _name_priorities
+    assert _name_priorities(["report-writer=1", "chat = 3"]) == {"report-writer": 1, "chat": 3}
+    assert _name_priorities(["report-writer="]) == {}
+    with pytest.raises(SystemExit):
+        _name_priorities(["report-writer"])
+    with pytest.raises(SystemExit):
+        _name_priorities(["report-writer=x"])

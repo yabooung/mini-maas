@@ -58,6 +58,22 @@ def _aliases(items: list[str]) -> dict[str, str]:
     return out
 
 
+def _name_priorities(items: list[str]) -> dict[str, int]:
+    """NAME=N pairs; a bare 'NAME=' (or '=') clears the map."""
+    out: dict[str, int] = {}
+    for it in items:
+        if "=" not in it:
+            raise SystemExit(f"--name-priority needs NAME=N (got {it!r})")
+        k, v = (s.strip() for s in it.split("=", 1))
+        if not v:
+            return {}
+        try:
+            out[k] = int(v)
+        except ValueError:
+            raise SystemExit(f"--name-priority: N must be an integer (got {it!r})") from None
+    return out
+
+
 def _parse_expiry(spec: str, utc_offset_hours: float) -> float | None:
     """'never' -> None (no expiry); 'YYYY-MM-DD' -> the end of that day in the quota time zone."""
     from datetime import datetime, timedelta, timezone
@@ -163,6 +179,8 @@ def _backend_change(a, cfg, st, current) -> int:
         fields["models"] = [m.strip() for m in a.models.split(",") if m.strip()]
     if a.alias is not None:
         fields["aliases"] = _aliases(a.alias)
+    if a.name_priority is not None:
+        fields["name_priority"] = _name_priorities(a.name_priority)
     if a.bcmd == "add":
         fields.setdefault("models", [])
 
@@ -177,6 +195,8 @@ def _backend_change(a, cfg, st, current) -> int:
     spec, stored_key = spec_of(b)
     print(f"{b.name}: server OK — lists {', '.join(report['models_listed'])}; 1-token test "
           f"{report['test_generation_ms']} ms")
+    if b.name_priority:
+        print("  priority by name: " + ", ".join(f"{n}={v}" for n, v in sorted(b.name_priority.items())))
     print(f"  routes {', '.join(b.served_names)} at priority {b.priority}, max_input_tokens {b.max_input_tokens}, "
           f"max_concurrency {b.max_concurrency or 'none'}, overflow {'yes' if b.accept_overflow else 'no'}, "
           f"key {'env ' + b.api_key_env if b.api_key_env else ('stored' if stored_key else 'none')}")
@@ -253,6 +273,9 @@ def main(argv: list[str] | None = None) -> int:
         kx.add_argument("--key-stdin", action="store_true",
                         help="read the server's key from stdin; stored in the gateway DB, never printed")
         x.add_argument("--priority", type=int, default=(100 if x is ba else None), help="lower number = preferred")
+        x.add_argument("--name-priority", action="append", default=None, metavar="NAME=N",
+                       help="priority for one requested name, overriding --priority for it (repeatable; on set, "
+                            "replaces all; NAME= alone clears all)")
         x.add_argument("--max-input-tokens", type=int, help="default on add: 85%% of the server's max_model_len")
         x.add_argument("--max-concurrency", type=int, help="gateway-side cap (0 = no cap)")
         x.add_argument("--overflow", action=argparse.BooleanOptionalAction, default=None,
@@ -425,6 +448,8 @@ def main(argv: list[str] | None = None) -> int:
                     state = f"DRAINED since {since} ({d['reason'] or '-'})" if d else "in service"
                     print(f"{b.name:<16}priority={b.priority:<5}{health:<6}"
                           f"inflight={s.get('inflight', '?') if s else '?':<5}{state}")
+                    if b.name_priority:
+                        print(f"{'':<16}by name: " + ", ".join(f"{n}={v}" for n, v in sorted(b.name_priority.items())))
                     if s and not s["healthy"] and s.get("last_error"):
                         print(f"{'':<16}last error: {s['last_error']}")
             elif a.bcmd == "drain":

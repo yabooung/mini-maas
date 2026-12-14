@@ -12,6 +12,11 @@ from .health import HealthMonitor
 class Candidate:
     backend: BackendCfg
     model: str  # backend's own model name (alias resolved)
+    priority: int | None = None  # for the requested name (BackendCfg.name_priority); None = backend's own
+
+    @property
+    def rank(self) -> int:
+        return self.backend.priority if self.priority is None else self.priority
 
 
 class RouteError(Exception):
@@ -88,15 +93,16 @@ class Router:
                                   f"{self._cfg.max_input_tokens_hard}")
         served: list[Candidate] = []
         fits: list[Candidate] = []
-        for b in sorted(self._cfg.backends, key=lambda b: b.priority):
+        for b in sorted(self._cfg.backends, key=lambda b: b.priority_for(requested_model)):
             if allowed is not None and b.name not in allowed:
                 continue
             m = b.resolve_model(requested_model)
             if m is None:
                 continue
-            served.append(Candidate(b, m))
+            c = Candidate(b, m, b.priority_for(requested_model))
+            served.append(c)
             if input_tokens <= b.max_input_tokens:
-                fits.append(Candidate(b, m))
+                fits.append(c)
         if not served:
             raise RouteError(404, f"model '{requested_model}' is not served by any backend")
         if not fits:
