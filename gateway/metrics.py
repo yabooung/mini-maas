@@ -24,6 +24,9 @@ CONN_RETRIES = Counter("mmaas_connection_retries_total",
 UPSTREAM_AUTH_FAILED = Counter("mmaas_upstream_auth_failed_total",
                                "Backend rejected the gateway's credentials (401/403): fix its api_key",
                                ["backend"])
+EXACT_FIT = Counter("mmaas_exact_fit_total",
+                    "Prompts counted by a backend's tokenizer because the estimate said they do not fit "
+                    "(result: fits | too_long | error)", ["backend", "result"])
 BACKEND_HEALTHY = Gauge("mmaas_backend_healthy", "1 if backend passes health checks", ["backend"])
 BACKEND_DRAINED = Gauge("mmaas_backend_drained",
                         "1 while a backend is drained for maintenance (no new requests routed to it)",

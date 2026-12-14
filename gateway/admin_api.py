@@ -67,6 +67,7 @@ class BackendIn(BaseModel):
     accept_overflow: bool | None = None
     cache_salt: bool | None = None
     probe_generate: bool | None = None
+    exact_fit: bool | None = None
     timeout_seconds: float | None = Field(default=None, gt=0)
     drained: bool = False
     dry_run: bool = False
@@ -229,7 +230,7 @@ def build_admin_router(state, refresh_backends) -> APIRouter:
         elif old is not None and not old.api_key_env:
             key = old.api_key
         for f in ("base_url", "models", "aliases", "priority", "name_priority", "max_input_tokens", "accept_overflow",
-                  "cache_salt", "probe_generate", "timeout_seconds"):
+                  "cache_salt", "probe_generate", "exact_fit", "timeout_seconds"):
             v = getattr(body, f)
             if v is not None:
                 fields[f] = v

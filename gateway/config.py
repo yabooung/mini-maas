@@ -76,6 +76,12 @@ class BackendCfg(BaseModel):
     # for everything while another stays first for one name: server A priority 5 and server B priority 10
     # with name_priority {report-writer: 1} -> chat traffic goes to A first, report writing to B first.
     name_priority: dict[str, int] = Field(default_factory=dict)
+    # When the rough size estimate says a request is too long for this backend (or leaves no room for the
+    # asked output), ask the backend's own tokenizer for the exact prompt size (vLLM POST /tokenize, chat
+    # template and tools included) before passing the backend by. The estimate counts a CJK character as
+    # one token, which is about twice too high for Korean, so a small-context server loses requests it could
+    # take. Only those requests pay the extra call; on any error the estimate decides, as before.
+    exact_fit: bool = False
 
     @model_validator(mode="after")
     def _key_from_env(self) -> "BackendCfg":

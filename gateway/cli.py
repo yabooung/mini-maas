@@ -169,7 +169,7 @@ def _backend_change(a, cfg, st, current) -> int:
         key = old.api_key  # unchanged stored key
     for opt, field in (("base_url", "base_url"), ("priority", "priority"), ("max_input_tokens", "max_input_tokens"),
                        ("timeout", "timeout_seconds"), ("overflow", "accept_overflow"), ("cache_salt", "cache_salt"),
-                       ("probe_generate", "probe_generate")):
+                       ("probe_generate", "probe_generate"), ("exact_fit", "exact_fit")):
         v = getattr(a, opt)
         if v is not None:
             fields[field] = v
@@ -197,6 +197,8 @@ def _backend_change(a, cfg, st, current) -> int:
           f"{report['test_generation_ms']} ms")
     if b.name_priority:
         print("  priority by name: " + ", ".join(f"{n}={v}" for n, v in sorted(b.name_priority.items())))
+    if b.exact_fit:
+        print("  exact fit: asks the server's /tokenize when the estimate says a request is too long")
     print(f"  routes {', '.join(b.served_names)} at priority {b.priority}, max_input_tokens {b.max_input_tokens}, "
           f"max_concurrency {b.max_concurrency or 'none'}, overflow {'yes' if b.accept_overflow else 'no'}, "
           f"key {'env ' + b.api_key_env if b.api_key_env else ('stored' if stored_key else 'none')}")
@@ -285,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
                        help="vLLM prefix-cache isolation per key")
         x.add_argument("--probe-generate", action=argparse.BooleanOptionalAction, default=None,
                        help="health probe also generates 1 token")
+        x.add_argument("--exact-fit", action=argparse.BooleanOptionalAction, default=None,
+                       help="when the estimate says a request is too long, ask the server's tokenizer "
+                            "(vLLM /tokenize) for the exact size first (default no)")
         x.add_argument("--dry-run", action="store_true", help="check and show, change nothing")
         x.add_argument("--no-reload", action="store_true", help="do not signal the running gateway")
     ba.add_argument("--drained", action="store_true", help="add it drained: no traffic until `undrain`")
@@ -450,6 +455,8 @@ def main(argv: list[str] | None = None) -> int:
                           f"inflight={s.get('inflight', '?') if s else '?':<5}{state}")
                     if b.name_priority:
                         print(f"{'':<16}by name: " + ", ".join(f"{n}={v}" for n, v in sorted(b.name_priority.items())))
+                    if b.exact_fit:
+                        print(f"{'':<16}exact fit (tokenizer) on")
                     if s and not s["healthy"] and s.get("last_error"):
                         print(f"{'':<16}last error: {s['last_error']}")
             elif a.bcmd == "drain":

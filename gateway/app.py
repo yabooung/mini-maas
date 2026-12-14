@@ -37,6 +37,7 @@ from .router import (
 )
 from .scheduler import NoBackend, QueueTimeout, Scheduler
 from .storage import KeyRecord, Storage, UsageRow
+from .tokencount import count_tokens
 
 log = logging.getLogger("uvicorn.error")  # same stream and format as the server's own messages
 
@@ -352,6 +353,23 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             state.limits.leave(key.id)
         return resp
 
+    async def _exact_sizes(model_req: str, body: dict, est_prompt: int, out_tokens: int,
+                           allowed: tuple[str, ...] | None) -> dict[str, int]:
+        """Exact prompt sizes from the tokenizers of `exact_fit` backends the estimate would pass by."""
+        targets = state.router.exact_fit_targets(model_req, est_prompt, allowed, out_tokens)
+        if not targets:
+            return {}
+        counts = await asyncio.gather(*(count_tokens(client, c.backend, c.model, body) for c in targets))
+        out: dict[str, int] = {}
+        for c, n in zip(targets, counts):
+            if n is None:
+                result = "error"
+            else:
+                out[c.backend.name] = n
+                result = "fits" if n <= c.backend.max_input_tokens else "too_long"
+            metrics.EXACT_FIT.labels(backend=c.backend.name, result=result).inc()
+        return out
+
     async def _llm_proxy(request: Request, key: KeyRecord):
         t0 = time.perf_counter()
         rid = request.headers.get("x-request-id") or uuid.uuid4().hex
@@ -371,9 +389,11 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             return _error(400, "'cache_salt' must be a non-empty string", "invalid_request", rid)
         stream = bool(body.get("stream"))
         est_prompt = estimate_request_tokens(body)
+        out_tokens = requested_output_tokens(body)
+        exact = await _exact_sizes(model_req, body, est_prompt, out_tokens, key.backends)
         try:
             cands = state.router.candidates(model_req, est_prompt, key.backends,
-                                            output_tokens=requested_output_tokens(body))
+                                            output_tokens=out_tokens, exact=exact)
         except RouteError as e:
             finalize(rid=rid, key=key, path=path, model_req=model_req, cand=None, status=e.status,
                      stream=stream, usage=None, est_prompt=est_prompt, completion_text="", t0=t0,

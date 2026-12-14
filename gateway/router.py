@@ -19,6 +19,11 @@ class Candidate:
         return self.backend.priority if self.priority is None else self.priority
 
 
+# A backend's tokenizer is asked only when the estimate is at most this many times its input limit: the
+# estimate is at most ~2x high (Korean), so beyond that the exact count cannot fit either.
+EXACT_FIT_MAX_RATIO = 3
+
+
 class RouteError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -78,8 +83,28 @@ class Router:
         """Config reload: route with the new backend list from the next request on."""
         self._cfg = cfg
 
+    def exact_fit_targets(self, requested_model: str, input_tokens: int,
+                          allowed: tuple[str, ...] | None = None, output_tokens: int = 0) -> list[Candidate]:
+        """Backends (`exact_fit: true`) worth asking for the exact prompt size: they serve the name for this
+        caller, can take work now, and the estimate alone would pass them by (too long, or no room for the
+        asked output) while the exact count still could fit."""
+        out = []
+        for b in self._cfg.backends:
+            if not b.exact_fit or (allowed is not None and b.name not in allowed):
+                continue
+            m = b.resolve_model(requested_model)
+            if m is None or not self._health.is_available(b.name):
+                continue
+            if input_tokens + output_tokens <= b.max_input_tokens:
+                continue  # the estimate already says it fits
+            if input_tokens > EXACT_FIT_MAX_RATIO * b.max_input_tokens:
+                continue
+            out.append(Candidate(b, m, b.priority_for(requested_model)))
+        return out
+
     def candidates(self, requested_model: str, input_tokens: int,
-                   allowed: tuple[str, ...] | None = None, output_tokens: int = 0) -> list[Candidate]:
+                   allowed: tuple[str, ...] | None = None, output_tokens: int = 0,
+                   exact: dict[str, int] | None = None) -> list[Candidate]:
         """`allowed` pins a caller to specific backends (e.g. experiments that must not silently fall back
         to a different quantization). Outside that set nothing is tried, so the caller gets 503 instead.
 
@@ -87,7 +112,11 @@ class Router:
         context with a 400, which is the caller's answer (4xx is not retried on another backend), so
         backends with room for both are preferred. `max_input_tokens` is ~85 % of the context, which makes
         it a safe in+out budget. Only a preference: when no healthy backend has that room the request is
-        routed as before rather than refused, since it may still fit."""
+        routed as before rather than refused, since it may still fit.
+
+        `exact` holds prompt sizes counted by a backend's own tokenizer (see `exact_fit_targets`); for those
+        backends it replaces the estimate."""
+        exact = exact or {}
         if input_tokens > self._cfg.max_input_tokens_hard:
             raise RouteError(413, f"input of ~{input_tokens} tokens exceeds hard limit "
                                   f"{self._cfg.max_input_tokens_hard}")
@@ -101,7 +130,7 @@ class Router:
                 continue
             c = Candidate(b, m, b.priority_for(requested_model))
             served.append(c)
-            if input_tokens <= b.max_input_tokens:
+            if exact.get(b.name, input_tokens) <= b.max_input_tokens:
                 fits.append(c)
         if not served:
             raise RouteError(404, f"model '{requested_model}' is not served by any backend")
@@ -116,7 +145,8 @@ class Router:
         if not healthy:
             raise RouteError(503, f"no healthy backend for '{requested_model}'")
         if output_tokens > 0:
-            roomy = [c for c in healthy if input_tokens + output_tokens <= c.backend.max_input_tokens]
+            roomy = [c for c in healthy
+                     if exact.get(c.backend.name, input_tokens) + output_tokens <= c.backend.max_input_tokens]
             if roomy:
                 return roomy
         return healthy

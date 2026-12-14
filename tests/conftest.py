@@ -29,6 +29,8 @@ class UpstreamState:
     gates: dict[str, asyncio.Event] = field(default_factory=dict)  # host -> completions wait for this
     active: dict[str, int] = field(default_factory=dict)           # completions running per host now
     model_cards: dict[str, list] = field(default_factory=dict)     # host -> GET /models data (default [])
+    tokenize_calls: list[dict] = field(default_factory=list)       # POST /tokenize log (host, body)
+    tokenize_broken: set[str] = field(default_factory=set)         # hosts whose /tokenize answers 500
 
 
 def make_upstream(state: UpstreamState) -> FastAPI:
@@ -85,6 +87,21 @@ def make_upstream(state: UpstreamState) -> FastAPI:
         if state.send_usage:
             out["usage"] = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
         return out
+
+    @app.post("/tokenize")
+    async def tokenize(request: Request):
+        # vLLM serves /tokenize at the root. Fake tokenizer: 2 characters per token, 5 per tool.
+        host = request.headers["host"]
+        body = await request.json()
+        state.tokenize_calls.append({"host": host, "body": body})
+        if host in state.tokenize_broken:
+            return JSONResponse({"error": "boom"}, status_code=500)
+        if denied(request):
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        text = "".join(m.get("content") or "" for m in body.get("messages") or []) if "messages" in body \
+            else body.get("prompt", "")
+        n = len(text) // 2 + 5 * len(body.get("tools") or [])
+        return {"count": n, "max_model_len": 128, "tokens": list(range(n))}
 
     @app.api_route("/echo/{rest:path}", methods=["GET", "POST"])
     async def echo(rest: str, request: Request):
