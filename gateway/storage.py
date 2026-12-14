@@ -412,15 +412,30 @@ class Storage:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def recent_requests(self, limit: int = 200, key_id: int | None = None, errors_only: bool = False) -> list[dict]:
-        """Latest ledger rows with the key name (no prompt text — the ledger has none)."""
+    def recent_requests(self, limit: int = 200, key_id: int | None = None, errors_only: bool = False,
+                        before_id: int | None = None, since_ts: float | None = None,
+                        until_ts: float | None = None) -> list[dict]:
+        """Ledger rows, newest first, with the key name (no prompt text — the ledger has none).
+
+        Paged by row id: pass the smallest `id` of the last page as `before_id` to get the rows before it. Ids only
+        grow, so a page never repeats or skips a row while new requests keep arriving. `since_ts` is inclusive,
+        `until_ts` exclusive."""
         where, args = [], []
         if key_id is not None:
             where.append("u.key_id=?")
             args.append(key_id)
         if errors_only:
             where.append("u.status>=400")
-        sql = ("SELECT u.ts, u.request_id, k.name AS key, u.path, u.model_requested, u.model_actual, u.backend,"
+        if before_id is not None:
+            where.append("u.id<?")
+            args.append(before_id)
+        if since_ts is not None:
+            where.append("u.ts>=?")
+            args.append(since_ts)
+        if until_ts is not None:
+            where.append("u.ts<?")
+            args.append(until_ts)
+        sql = ("SELECT u.id, u.ts, u.request_id, k.name AS key, u.path, u.model_requested, u.model_actual, u.backend,"
                " u.status, u.stream, u.prompt_tokens, u.completion_tokens, u.usage_estimated, u.latency_ms,"
                " u.ttft_ms, u.queue_ms, u.fallback_from FROM usage u LEFT JOIN api_keys k ON k.id=u.key_id"
                + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY u.id DESC LIMIT ?")

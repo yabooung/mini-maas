@@ -387,23 +387,60 @@ async function usage() {
   await load();
 }
 
+const PAGE = 200;
+
 async function requests() {
   const el = $("tab-requests");
+  const keySel = h("select", {}, h("option", { value: "" }, "모든 키"));
+  const from = h("input", { type: "date" });
+  const to = h("input", { type: "date" });
   const errors = h("input", { type: "checkbox" });
   const out = h("div", {});
-  async function load() {
-    const { data } = await api("GET", `/admin/api/requests?limit=200&errors_only=${errors.checked}`);
+  const status = h("span", { class: "small" });
+  const more = h("button", { hidden: true }, `${PAGE}건 더 보기`);
+  let rows = [], nextBefore = null, seq = 0;   // seq: a slower answer to an older filter must not overwrite
+
+  try {
+    const { data } = await api("GET", "/admin/api/keys");
+    for (const k of data.keys) keySel.append(h("option", { value: k.id }, k.status === "active" ? k.name : `${k.name} (${k.status})`));
+  } catch (e) { if (e.message === "unauthorized") return; }
+
+  function draw() {
     out.replaceChildren(table(["시각", "키", "요청 모델", "서버", "상태", "입력", "출력", "대기 ms", "첫 토큰 ms", "전체 ms", "넘어온 서버"],
-      data.rows.map((r) => [when(r.ts), r.key ?? "-", r.model_requested ?? "-", r.backend ?? "-",
+      rows.map((r) => [when(r.ts), r.key ?? "-", r.model_requested ?? "-", r.backend ?? "-",
         h("span", { class: `st ${r.status < 400 ? "ok" : (r.status === 429 || r.status === 499 ? "warn" : "bad")}` }, r.status),
         num(r.prompt_tokens) + (r.usage_estimated ? " (추정)" : ""), num(r.completion_tokens),
         ms(r.queue_ms), ms(r.ttft_ms), ms(r.latency_ms), r.fallback_from ?? ""]), [5, 6, 7, 8, 9]));
+    more.hidden = nextBefore === null;
+    status.textContent = `${num(rows.length)}건 표시${nextBefore === null ? " · 조건에 맞는 기록 끝" : ""}`;
   }
-  errors.onchange = load;
-  fill(el, h("div", { class: "bar" }, h("label", { class: "check" }, errors, "오류만"),
-    h("button", { onclick: load }, "새로 읽기")), out,
-    h("p", { class: "small" }, "최근 200건. 질문·답변 내용은 저장하지 않으므로 여기에도 없다. 499 = 요청자가 끊음, 429 = 한도."));
-  await load();
+  async function load(append) {
+    const q = new URLSearchParams({ limit: PAGE, errors_only: errors.checked });
+    if (keySel.value) q.set("key_id", keySel.value);
+    if (from.value) q.set("date_from", from.value);
+    if (to.value) q.set("date_to", to.value);
+    if (append && nextBefore !== null) q.set("before_id", nextBefore);
+    const my = ++seq;
+    more.disabled = true;
+    try {
+      const { data } = await api("GET", `/admin/api/requests?${q}`);
+      if (my !== seq) return;
+      rows = append ? rows.concat(data.rows) : data.rows;
+      nextBefore = data.next_before;
+      draw();
+    } catch (e) {
+      if (e.message !== "unauthorized") status.textContent = e.message;
+    } finally { more.disabled = false; }
+  }
+  const reload = () => load(false);
+  for (const c of [keySel, from, to, errors]) c.onchange = reload;
+  more.onclick = () => load(true);
+  fill(el, h("div", { class: "bar" }, "키", keySel, "날짜", from, "~", to,
+    h("label", { class: "check" }, errors, "오류만"), h("button", { onclick: reload }, "새로 읽기")), out,
+    h("div", { class: "bar" }, more, status),
+    h("p", { class: "small" }, `새 것부터 ${PAGE}건씩. 날짜는 한국 시간, 두 날짜 모두 포함. ` +
+      "질문·답변 내용은 저장하지 않으므로 여기에도 없다. 499 = 요청자가 끊음, 429 = 한도."));
+  await reload();
 }
 
 async function audit() {

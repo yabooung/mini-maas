@@ -124,6 +124,58 @@ async def test_backends_add_dry_run_update_drain_remove(upstream_state, tmp_path
     await done(c, up, st)
 
 
+async def test_request_log_pages_back_and_filters_by_key_and_day(upstream_state, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from gateway.storage import UsageRow
+    c, gws, up, st, A = await make(upstream_state, tmp_path)
+    tz = timezone(timedelta(hours=gws.cfg.ratelimit.quota_utc_offset_hours))
+    _, a = st.create_key("team-a")
+    _, b = st.create_key("team-b")
+
+    def add(key, day, hour, status=200):
+        ts = datetime(2026, 12, day, hour, tzinfo=tz).timestamp()
+        st.record_usage(UsageRow(request_id=f"r{key.id}-{day}-{hour}", key_id=key.id, path="/v1/chat/completions",
+                                 model_requested="default", model_actual="m", backend="llama-small", status=status,
+                                 stream=False, prompt_tokens=1, completion_tokens=1, usage_estimated=False,
+                                 latency_ms=1.0, ttft_ms=None, ts=ts))
+
+    for hour in range(5):
+        add(a, 1, hour)                 # 12-01 00:00~04:00 local, the first hour is the edge of the day
+    for hour in (0, 12, 23):
+        add(b, 2, hour)                 # 12-02, both ends of the day
+    add(a, 3, 9, status=500)
+
+    async def get(q):
+        r = await c.get(f"/admin/api/requests?{q}", headers=A)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    seen, before, pages = [], None, 0
+    while True:
+        page = await get("limit=4" + (f"&before_id={before}" if before else ""))
+        pages += 1
+        seen += [x["id"] for x in page["rows"]]
+        if pages == 1:
+            add(b, 4, 1)                # a new request while paging must not shift the older pages
+        if page["next_before"] is None:
+            break
+        before = page["next_before"]
+    assert pages == 3 and len(seen) == 9 and seen == sorted(seen, reverse=True)
+
+    assert {x["key"] for x in (await get(f"key_id={b.id}"))["rows"]} == {"team-b"}
+    day2 = await get("date_from=2026-12-02&date_to=2026-12-02")
+    assert [x["key"] for x in day2["rows"]] == ["team-b"] * 3 and day2["next_before"] is None
+    assert len((await get("date_from=2026-12-01&date_to=2026-12-01"))["rows"]) == 5
+    assert len((await get("date_from=2026-12-02"))["rows"]) == 5           # 12-02 three, 12-03 one, 12-04 one
+    errs = await get(f"errors_only=true&key_id={a.id}")
+    assert [x["status"] for x in errs["rows"]] == [500]
+    for bad in ("date_from=12/01", "date_to=2026-13-01"):
+        r = await c.get(f"/admin/api/requests?{bad}", headers=A)
+        assert r.status_code == 400 and r.json()["detail"]["error"]["type"] == "invalid_request"
+    await done(c, up, st)
+
+
 async def test_yaml_store_allows_drain_but_not_edits(upstream_state, tmp_path):
     c, gws, up, st, A = await make(upstream_state, tmp_path, store="yaml")
     r = await c.post("/admin/api/backends", headers=A, json={"name": "gpu-b", "base_url": "http://gpu-b/v1"})
