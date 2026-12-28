@@ -43,6 +43,9 @@ routing:
       # max_concurrency: 8        # requests the gateway keeps in flight here; more wait in the gateway queue,
       #                           # ordered by key tier (service < test < dev), or overflow to the next backend
       # accept_overflow: false    # a slow last resort: only used while every better backend is down or drained
+      # min_output_tokens: 512    # raise a caller's smaller max_tokens to this, for this server only: a model
+      #                           # that always reasons before answering spends a small limit on reasoning
+      #                           # and returns an empty answer (no error)
   # queue_timeout_seconds: 600   # waiting longer than this for a free backend -> 503 queue_timeout
   # backends_store: db           # keep the backend list in the gateway DB (seeded once from `backends` above)
   #                              # and change it with `mmaas backends add/set/remove`; default yaml = this file

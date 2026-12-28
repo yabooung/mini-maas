@@ -33,6 +33,7 @@ from .router import (
     Router,
     estimate_request_tokens,
     estimate_tokens,
+    raise_output_limit,
     requested_output_tokens,
 )
 from .scheduler import NoBackend, QueueTimeout, Scheduler
@@ -433,6 +434,8 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
                 upstream = dict(body, model=cand.model)
                 if b.cache_salt:
                     upstream["cache_salt"] = _cache_salt(key, client_salt)
+                if raise_output_limit(upstream, b.min_output_tokens):
+                    metrics.OUTPUT_LIMIT_RAISED.labels(backend=b.name).inc()
                 headers = dict(fwd_headers)
                 if b.api_key:
                     headers["authorization"] = f"Bearer {b.api_key}"

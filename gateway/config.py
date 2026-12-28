@@ -82,6 +82,14 @@ class BackendCfg(BaseModel):
     # one token, which is about twice too high for Korean, so a small-context server loses requests it could
     # take. Only those requests pay the extra call; on any error the estimate decides, as before.
     exact_fit: bool = False
+    # Smallest output limit (`max_tokens` / `max_completion_tokens`) this backend is sent: a caller's smaller
+    # limit is raised to it, a request without a limit is left alone. For a server whose model always
+    # reasons before it answers and cannot switch that off per request: the reasoning counts against the
+    # output limit, so a short call ("answer with one number", max_tokens 20) spends the limit on reasoning
+    # and comes back with an empty answer and no error. Callers keep asking for the answer length they
+    # want and do not need to know which server replies; the answer may then be longer than asked.
+    # Unset = requests pass unchanged.
+    min_output_tokens: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _key_from_env(self) -> "BackendCfg":

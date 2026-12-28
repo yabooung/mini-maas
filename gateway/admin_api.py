@@ -68,6 +68,7 @@ class BackendIn(BaseModel):
     cache_salt: bool | None = None
     probe_generate: bool | None = None
     exact_fit: bool | None = None
+    min_output_tokens: int | None = Field(default=None, ge=0)  # 0 = unset
     timeout_seconds: float | None = Field(default=None, gt=0)
     drained: bool = False
     dry_run: bool = False
@@ -236,6 +237,8 @@ def build_admin_router(state, refresh_backends) -> APIRouter:
                 fields[f] = v
         if body.max_concurrency is not None:
             fields["max_concurrency"] = body.max_concurrency or None
+        if body.min_output_tokens is not None:
+            fields["min_output_tokens"] = body.min_output_tokens or None
         if not fields.get("base_url"):
             raise HTTPException(400, {"error": {"message": "base_url is required", "type": "invalid_request"}})
         try:

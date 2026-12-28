@@ -74,6 +74,30 @@ def requested_output_tokens(body: dict) -> int:
     return n
 
 
+_OUTPUT_KEYS = ("max_tokens", "max_completion_tokens")
+
+
+def output_tokens_on(b: BackendCfg, output_tokens: int) -> int:
+    """The output limit backend `b` would be sent for a caller asking `output_tokens` (0 = none asked)."""
+    if output_tokens > 0 and b.min_output_tokens:
+        return max(output_tokens, b.min_output_tokens)
+    return output_tokens
+
+
+def raise_output_limit(body: dict, floor: int | None) -> bool:
+    """Raise the output limits in `body` that are under `floor` (a backend's `min_output_tokens`), in place.
+    A request that names no limit is left alone. True when something was raised."""
+    raised = False
+    if not floor:
+        return raised
+    for k in _OUTPUT_KEYS:
+        v = body.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and 0 < v < floor:
+            body[k] = floor
+            raised = True
+    return raised
+
+
 class Router:
     def __init__(self, cfg: RoutingCfg, health: HealthMonitor):
         self._cfg = cfg
@@ -95,7 +119,7 @@ class Router:
             m = b.resolve_model(requested_model)
             if m is None or not self._health.is_available(b.name):
                 continue
-            if input_tokens + output_tokens <= b.max_input_tokens:
+            if input_tokens + output_tokens_on(b, output_tokens) <= b.max_input_tokens:
                 continue  # the estimate already says it fits
             if input_tokens > EXACT_FIT_MAX_RATIO * b.max_input_tokens:
                 continue
@@ -115,7 +139,8 @@ class Router:
         routed as before rather than refused, since it may still fit.
 
         `exact` holds prompt sizes counted by a backend's own tokenizer (see `exact_fit_targets`); for those
-        backends it replaces the estimate."""
+        backends it replaces the estimate. A backend with `min_output_tokens` is checked for the limit it
+        would actually be sent."""
         exact = exact or {}
         if input_tokens > self._cfg.max_input_tokens_hard:
             raise RouteError(413, f"input of ~{input_tokens} tokens exceeds hard limit "
@@ -146,7 +171,8 @@ class Router:
             raise RouteError(503, f"no healthy backend for '{requested_model}'")
         if output_tokens > 0:
             roomy = [c for c in healthy
-                     if exact.get(c.backend.name, input_tokens) + output_tokens <= c.backend.max_input_tokens]
+                     if exact.get(c.backend.name, input_tokens) + output_tokens_on(c.backend, output_tokens)
+                     <= c.backend.max_input_tokens]
             if roomy:
                 return roomy
         return healthy

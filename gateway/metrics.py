@@ -27,6 +27,9 @@ UPSTREAM_AUTH_FAILED = Counter("mmaas_upstream_auth_failed_total",
 EXACT_FIT = Counter("mmaas_exact_fit_total",
                     "Prompts counted by a backend's tokenizer because the estimate said they do not fit "
                     "(result: fits | too_long | error)", ["backend", "result"])
+OUTPUT_LIMIT_RAISED = Counter("mmaas_output_limit_raised_total",
+                              "Requests whose output limit was raised to the backend's min_output_tokens",
+                              ["backend"])
 BACKEND_HEALTHY = Gauge("mmaas_backend_healthy", "1 if backend passes health checks", ["backend"])
 BACKEND_DRAINED = Gauge("mmaas_backend_drained",
                         "1 while a backend is drained for maintenance (no new requests routed to it)",

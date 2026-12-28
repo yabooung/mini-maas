@@ -175,6 +175,10 @@ def _backend_change(a, cfg, st, current) -> int:
             fields[field] = v
     if a.max_concurrency is not None:
         fields["max_concurrency"] = a.max_concurrency or None
+    if a.min_output_tokens is not None:
+        if a.min_output_tokens < 0:
+            raise SystemExit("--min-output-tokens: 0 (off) or a positive number")
+        fields["min_output_tokens"] = a.min_output_tokens or None
     if a.models is not None:
         fields["models"] = [m.strip() for m in a.models.split(",") if m.strip()]
     if a.alias is not None:
@@ -199,6 +203,8 @@ def _backend_change(a, cfg, st, current) -> int:
         print("  priority by name: " + ", ".join(f"{n}={v}" for n, v in sorted(b.name_priority.items())))
     if b.exact_fit:
         print("  exact fit: asks the server's /tokenize when the estimate says a request is too long")
+    if b.min_output_tokens:
+        print(f"  min output tokens: a smaller max_tokens is raised to {b.min_output_tokens} for this server")
     print(f"  routes {', '.join(b.served_names)} at priority {b.priority}, max_input_tokens {b.max_input_tokens}, "
           f"max_concurrency {b.max_concurrency or 'none'}, overflow {'yes' if b.accept_overflow else 'no'}, "
           f"key {'env ' + b.api_key_env if b.api_key_env else ('stored' if stored_key else 'none')}")
@@ -290,6 +296,9 @@ def main(argv: list[str] | None = None) -> int:
         x.add_argument("--exact-fit", action=argparse.BooleanOptionalAction, default=None,
                        help="when the estimate says a request is too long, ask the server's tokenizer "
                             "(vLLM /tokenize) for the exact size first (default no)")
+        x.add_argument("--min-output-tokens", type=int, metavar="N",
+                       help="raise a caller's smaller max_tokens to N for this server (0 = off): for a model "
+                            "that always reasons before answering, so short calls do not come back empty")
         x.add_argument("--dry-run", action="store_true", help="check and show, change nothing")
         x.add_argument("--no-reload", action="store_true", help="do not signal the running gateway")
     ba.add_argument("--drained", action="store_true", help="add it drained: no traffic until `undrain`")
@@ -457,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"{'':<16}by name: " + ", ".join(f"{n}={v}" for n, v in sorted(b.name_priority.items())))
                     if b.exact_fit:
                         print(f"{'':<16}exact fit (tokenizer) on")
+                    if b.min_output_tokens:
+                        print(f"{'':<16}min output tokens {b.min_output_tokens}")
                     if s and not s["healthy"] and s.get("last_error"):
                         print(f"{'':<16}last error: {s['last_error']}")
             elif a.bcmd == "drain":
