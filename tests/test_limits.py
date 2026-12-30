@@ -111,10 +111,17 @@ async def test_tokens_per_minute_then_window_slides(upstream_state):
     await close(c, up, st)
 
 
-async def test_daily_quota_counts_earlier_ledger_rows_and_resets_at_local_midnight(upstream_state, tmp_path):
+async def test_daily_quota_counts_earlier_ledger_rows_and_resets_at_local_midnight(upstream_state, tmp_path,
+                                                                                   monkeypatch):
     from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
     kst = timezone(timedelta(hours=9))
     t_day = datetime(2026, 12, 10, 23, 0, tzinfo=kst).timestamp()
+    now = [t_day]
+    # The ledger stamps each row with the wall clock. Give it the same fake clock as the limits: otherwise the
+    # rows the gateway writes below carry the real date, and once that is past the pretended midnight they are
+    # counted in the new day when it is reloaded from the ledger (this test failed from 2026-12-11 on).
+    monkeypatch.setattr("gateway.storage.time", SimpleNamespace(time=lambda: now[0]))
     raw = cfg_three()
     raw["storage"]["sqlite_path"] = str(tmp_path / "gw.db")
     c, gws, up, st = await make_gw(raw, upstream_state)
@@ -125,7 +132,6 @@ async def test_daily_quota_counts_earlier_ledger_rows_and_resets_at_local_midnig
                              1.0, None, ts=t_day - 3600))
     st.record_usage(UsageRow("old-0", rec.id, "/v1/chat/completions", "m", "m", "gpu-a", 200, False, 500, 0, False,
                              1.0, None, ts=t_day - 86400))
-    now = [t_day]
     gws.limits = KeyLimits(st, 9, clock=lambda: now[0])
     assert (await c.post("/v1/chat/completions", json=body("a"), headers=auth(k))).status_code == 200  # 95 < 100
     r = await c.post("/v1/chat/completions", json=body("b"), headers=auth(k))                        # 105
