@@ -699,6 +699,28 @@ async def test_metrics_count_requests_and_tokens_per_key(gw, key):
     assert any(ln.startswith("mmaas_key_requests_total{") and f'key="{rec.name}"' in ln for ln in body.splitlines())
 
 
+async def test_recent_requests_is_off_by_default_and_lists_finished_requests_when_on(gw, key):
+    c, state = gw
+    plain, rec = key
+    await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))
+    assert (await c.get("/recent")).status_code == 404          # off: nothing is kept or served
+
+    state.cfg.logging.recent_requests = 2
+    for _ in range(3):
+        assert (await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))).status_code == 200
+    body = (await c.get("/recent")).json()
+    rows = body["requests"]
+    assert len(rows) == 2                                        # only the last N are kept
+    row = rows[-1]
+    assert row["key"] == rec.name and row["status"] == 200 and row["model"] == CHAT["model"]
+    assert row["backend"] and row["prompt_tokens"] > 0 and row["completion_tokens"] > 0
+    assert set(row) == {"ts", "key", "backend", "model", "status", "prompt_tokens", "completion_tokens",
+                        "latency_ms"}                            # no client address, no content
+    assert (await c.get("/recent", params={"backend": "no-such-server"})).json()["requests"] == []
+    assert (await c.get("/recent", params={"since": body["now"]})).json()["requests"] == []
+    assert len((await c.get("/recent", params={"limit": 1})).json()["requests"]) == 1
+
+
 def _c(p):
     ch = p.get("choices") or []
     return ch[0]["delta"].get("content", "") if ch else ""

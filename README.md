@@ -45,6 +45,7 @@ Status (2026-12): in production; unit tests and `kustomize build` pass in CI. Th
 | Streaming | SSE passthrough with TTFT measured at the gateway; usage captured from the final chunk |
 | Logging | meta log (who/what/when/how long, no prompt text) always; body log opt-in and separate |
 | Metrics | requests, latency & TTFT histograms, tokens, requests and tokens per API key name (`mmaas_key_requests_total`, `mmaas_key_tokens_total`), estimated-usage rows, fallbacks, rate-limited, auth failures, backend health, in-flight |
+| Recent requests | optional (`logging.recent_requests: N`, off by default): `GET /recent` lists the last N finished requests without a key — time, key name, backend, requested model, status, token counts, latency; no client address and no content. For a dashboard next to a model server, which cannot tell who sent a request |
 | Tools | `/tools/{name}/…` reverse proxy for non-LLM services (e.g. a search index) under the same keys |
 | Cache isolation | for vLLM backends marked `cache_salt: true`, the gateway sets vLLM's `cache_salt` from the caller's key (mixed with the caller's own salt, e.g. per user), so prefix-cache hits — and their timing side channel — never cross keys |
 

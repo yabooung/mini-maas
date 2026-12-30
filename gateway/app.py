@@ -9,6 +9,7 @@ import logging
 import signal
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -181,6 +182,7 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         limits=KeyLimits(storage, cfg.ratelimit.quota_utc_offset_hours),
     )
     health.on_tick = state.scheduler.dispatch  # a backend that recovers or is undrained serves waiters
+    recent: deque[dict] = deque()  # last finished requests for GET /recent (logging.recent_requests)
 
     def reload_config() -> dict:
         """Re-read the config file and apply backends, tools and rate limits without a restart (requests
@@ -278,6 +280,17 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
     async def prom():
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
+    @app.get("/recent")
+    async def recent_requests(backend: str | None = None, since: float = 0.0, limit: int = 200):
+        # Unauthenticated like /metrics, and off unless logging.recent_requests is set: who (key name) sent
+        # what size of request to which backend, for a dashboard next to the model server. It carries no
+        # client address and no content. `since` (a `ts` or `now` from an earlier answer) returns newer rows.
+        if not cfg.logging.recent_requests:
+            raise HTTPException(404, {"error": {"message": "recent requests are off (logging.recent_requests)",
+                                                "type": "not_enabled"}})
+        rows = [r for r in recent if r["ts"] > since and (backend is None or r["backend"] == backend)]
+        return {"now": round(time.time(), 3), "requests": rows[-max(1, min(limit, 1000)):]}
+
     @app.get("/admin/backends")
     async def backends(_: KeyRecord = Depends(require_key)):
         return health.snapshot()
@@ -325,6 +338,12 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
             metrics.TOKENS.labels(backend=lb, model=lm, kind="completion").inc(c_tok)
             metrics.KEY_TOKENS.labels(key=key.name, backend=lb, kind="prompt").inc(p_tok)
             metrics.KEY_TOKENS.labels(key=key.name, backend=lb, kind="completion").inc(c_tok)
+        if cfg.logging.recent_requests:
+            recent.append({"ts": round(time.time(), 3), "key": key.name, "backend": backend, "model": model_req,
+                           "status": status, "prompt_tokens": p_tok, "completion_tokens": c_tok,
+                           "latency_ms": round(latency_ms, 1)})
+            while len(recent) > cfg.logging.recent_requests:
+                recent.popleft()
         state.log.meta({
             "request_id": rid, "key": key.name, "ip": client_ip, "path": path,
             "model_requested": model_req, "model_actual": model_act, "backend": backend,

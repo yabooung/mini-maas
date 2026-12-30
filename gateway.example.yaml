@@ -10,6 +10,7 @@ storage:
 logging:
   meta_log: ./data/requests.jsonl       # always on: who/what/when/how long, no prompt text
   body_log: null                        # set a path to also log prompt/response bodies (separate file, separate retention)
+  recent_requests: 0                    # N > 0: GET /recent (no key) lists the last N requests - key name, backend, tokens; no address, no content
 
 health:
   interval_seconds: 5                   # background probe of every backend

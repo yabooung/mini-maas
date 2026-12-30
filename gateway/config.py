@@ -27,6 +27,10 @@ class StorageCfg(BaseModel):
 class LoggingCfg(BaseModel):
     meta_log: str | None = "./data/requests.jsonl"
     body_log: str | None = None
+    # Keep the last N finished requests in memory and serve them at GET /recent without a key, for a
+    # dashboard on the internal network: time, key name, backend, requested model, status, token counts,
+    # latency. No client address and no content. 0 = off (GET /recent answers 404).
+    recent_requests: int = Field(default=0, ge=0, le=10000)
 
 
 class HealthCfg(BaseModel):
