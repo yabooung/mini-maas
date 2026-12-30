@@ -44,7 +44,7 @@ Status (2026-12): in production; unit tests and `kustomize build` pass in CI. Th
 | Live config | `mmaas reload` (SIGHUP) re-reads backends, tools and rate limits without a restart; an invalid file is rejected and the running config kept; `mmaas wait-idle` waits for zero requests in flight before a restart |
 | Streaming | SSE passthrough with TTFT measured at the gateway; usage captured from the final chunk |
 | Logging | meta log (who/what/when/how long, no prompt text) always; body log opt-in and separate |
-| Metrics | requests, latency & TTFT histograms, tokens, estimated-usage rows, fallbacks, rate-limited, auth failures, backend health, in-flight |
+| Metrics | requests, latency & TTFT histograms, tokens, requests and tokens per API key name (`mmaas_key_requests_total`, `mmaas_key_tokens_total`), estimated-usage rows, fallbacks, rate-limited, auth failures, backend health, in-flight |
 | Tools | `/tools/{name}/…` reverse proxy for non-LLM services (e.g. a search index) under the same keys |
 | Cache isolation | for vLLM backends marked `cache_salt: true`, the gateway sets vLLM's `cache_salt` from the caller's key (mixed with the caller's own salt, e.g. per user), so prefix-cache hits — and their timing side channel — never cross keys |
 

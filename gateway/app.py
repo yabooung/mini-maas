@@ -319,9 +319,12 @@ def create_app(cfg: GatewayConfig, *, client: httpx.AsyncClient | None = None,
         metrics.LATENCY.labels(backend=lb, model=lm).observe(latency_ms / 1000)
         if ttft is not None:
             metrics.TTFT.labels(backend=lb, model=lm).observe(ttft)
+        metrics.KEY_REQUESTS.labels(key=key.name, backend=lb, result="ok" if status < 400 else "error").inc()
         if status < 400:
             metrics.TOKENS.labels(backend=lb, model=lm, kind="prompt").inc(p_tok)
             metrics.TOKENS.labels(backend=lb, model=lm, kind="completion").inc(c_tok)
+            metrics.KEY_TOKENS.labels(key=key.name, backend=lb, kind="prompt").inc(p_tok)
+            metrics.KEY_TOKENS.labels(key=key.name, backend=lb, kind="completion").inc(c_tok)
         state.log.meta({
             "request_id": rid, "key": key.name, "ip": client_ip, "path": path,
             "model_requested": model_req, "model_actual": model_act, "backend": backend,

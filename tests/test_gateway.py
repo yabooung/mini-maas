@@ -681,6 +681,24 @@ async def test_metrics_endpoint_exposes_counters(gw, key):
     assert "mmaas_requests_total" in body and "mmaas_tokens_total" in body and "mmaas_backend_healthy" in body
 
 
+async def test_metrics_count_requests_and_tokens_per_key(gw, key):
+    from gateway import metrics
+
+    def total(counter, **want):
+        return sum(s.value for m in counter.collect() for s in m.samples
+                   if s.name.endswith("_total") and all(s.labels.get(k) == v for k, v in want.items()))
+
+    c, _ = gw
+    plain, rec = key
+    n0 = total(metrics.KEY_REQUESTS, key=rec.name, result="ok")
+    t0 = total(metrics.KEY_TOKENS, key=rec.name)
+    assert (await c.post("/v1/chat/completions", json=CHAT, headers=auth(plain))).status_code == 200
+    assert total(metrics.KEY_REQUESTS, key=rec.name, result="ok") == n0 + 1
+    assert total(metrics.KEY_TOKENS, key=rec.name) > t0
+    body = (await c.get("/metrics")).text
+    assert any(ln.startswith("mmaas_key_requests_total{") and f'key="{rec.name}"' in ln for ln in body.splitlines())
+
+
 def _c(p):
     ch = p.get("choices") or []
     return ch[0]["delta"].get("content", "") if ch else ""
